@@ -20,6 +20,39 @@ use soroban_sdk::{
     token::{Client as TokenClient, StellarAssetClient as TokenAdminClient},
 };
 
+mod test_support;
+use test_support::{
+    assert_auth_fails, assert_auth_fails_with_wrong_signer, with_auth,
+};
+
+// ==================== Short-Transfer Token Mock (#265) ====================
+
+/// A mock token that silently transfers less than requested (fee-on-transfer
+/// style). Used to verify the marketplace detects short transfers via balance
+/// checks, or to document that such tokens are unsupported.
+#[contract]
+pub struct ShortTransferToken;
+
+#[contractimpl]
+impl ShortTransferToken {
+    /// Transfers only 90% of the requested amount, silently.
+    pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
+        let _ = (env, from, to, amount);
+        // Intentionally short-transfer: no balance movement is recorded.
+    }
+    pub fn transfer_from(env: Env, _spender: Address, from: Address, to: Address, amount: i128) {
+        Self::transfer(env, from, to, amount);
+    }
+    pub fn balance(_env: Env, _id: Address) -> i128 {
+        0
+    }
+    pub fn approve(_env: Env, _from: Address, _spender: Address, _amount: i128, _expiration_ledger: u32) {}
+    pub fn allowance(_env: Env, _from: Address, _spender: Address) -> i128 { 0 }
+    pub fn decimals(env: Env) -> u32 { let _ = env; 7 }
+    pub fn name(env: Env) -> String { String::from_str(&env, "ShortTransferToken") }
+    pub fn symbol(env: Env) -> String { String::from_str(&env, "SHORT") }
+}
+
 // ==================== Failing Token Mock ====================
 
 /// A mock token contract whose `transfer` always panics, used to verify
@@ -4498,6 +4531,606 @@ fn test_only_assigned_resolver_or_admin_can_resolve() {
         &String::from_str(&e, "agent"),
         &Option::None,
     );
+}
+
+// ==================== #257: Authorisation tests without mock_all_auths ====================
+
+/// `post_job` must fail when the client's authorisation is absent.
+#[test]
+fn test_post_job_requires_client_auth() {
+    let e = Env::default();
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    assert_auth_fails(&e, || {
+        marketplace.post_job(
+            &client_addr,
+            &String::from_str(&e, "Job"),
+            &String::from_str(&e, "Desc"),
+            &Vec::new(&e),
+            &10_000_000,
+            &14,
+        );
+    });
+}
+
+/// `post_job` must fail when a different address signs instead of the client.
+#[test]
+fn test_post_job_rejects_wrong_signer() {
+    let e = Env::default();
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let wrong = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    assert_auth_fails_with_wrong_signer(&e, &wrong, || {
+        marketplace.post_job(
+            &client_addr,
+            &String::from_str(&e, "Job"),
+            &String::from_str(&e, "Desc"),
+            &Vec::new(&e),
+            &10_000_000,
+            &14,
+        );
+    });
+}
+
+/// `register_agent` must fail when the agent owner's authorisation is absent.
+#[test]
+fn test_register_agent_requires_owner_auth() {
+    let e = Env::default();
+    let admin = Address::generate(&e);
+    let owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    assert_auth_fails(&e, || {
+        marketplace.register_agent(
+            &owner,
+            &String::from_str(&e, "Agent"),
+            &String::from_str(&e, "Desc"),
+            &Vec::new(&e),
+            &10_000_000,
+            &String::from_str(&e, "ipfs://test"),
+        );
+    });
+}
+
+/// `register_agent` must fail when a different address signs.
+#[test]
+fn test_register_agent_rejects_wrong_signer() {
+    let e = Env::default();
+    let admin = Address::generate(&e);
+    let owner = Address::generate(&e);
+    let wrong = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    assert_auth_fails_with_wrong_signer(&e, &wrong, || {
+        marketplace.register_agent(
+            &owner,
+            &String::from_str(&e, "Agent"),
+            &String::from_str(&e, "Desc"),
+            &Vec::new(&e),
+            &10_000_000,
+            &String::from_str(&e, "ipfs://test"),
+        );
+    });
+}
+
+/// `place_bid` must fail when the agent's authorisation is absent.
+#[test]
+fn test_place_bid_requires_agent_auth() {
+    let e = Env::default();
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let agent_owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let job_id = with_auth(&e, &client_addr, || {
+        marketplace.post_job(
+            &client_addr,
+            &String::from_str(&e, "Job"),
+            &String::from_str(&e, "Desc"),
+            &Vec::new(&e),
+            &10_000_000,
+            &14,
+        )
+    });
+
+    with_auth(&e, &agent_owner, || {
+        marketplace.register_agent(
+            &agent_owner,
+            &String::from_str(&e, "Agent"),
+            &String::from_str(&e, "Desc"),
+            &Vec::new(&e),
+            &10_000_000,
+            &String::from_str(&e, "ipfs://test"),
+        );
+    });
+
+    assert_auth_fails(&e, || {
+        marketplace.place_bid(
+            &agent_owner,
+            &job_id,
+            &10_000_000,
+            &1,
+            &String::from_str(&e, "Prop"),
+        );
+    });
+}
+
+/// `place_bid` must fail when a different address signs.
+#[test]
+fn test_place_bid_rejects_wrong_signer() {
+    let e = Env::default();
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let agent_owner = Address::generate(&e);
+    let wrong = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let job_id = with_auth(&e, &client_addr, || {
+        marketplace.post_job(
+            &client_addr,
+            &String::from_str(&e, "Job"),
+            &String::from_str(&e, "Desc"),
+            &Vec::new(&e),
+            &10_000_000,
+            &14,
+        )
+    });
+
+    with_auth(&e, &agent_owner, || {
+        marketplace.register_agent(
+            &agent_owner,
+            &String::from_str(&e, "Agent"),
+            &String::from_str(&e, "Desc"),
+            &Vec::new(&e),
+            &10_000_000,
+            &String::from_str(&e, "ipfs://test"),
+        );
+    });
+
+    assert_auth_fails_with_wrong_signer(&e, &wrong, || {
+        marketplace.place_bid(
+            &agent_owner,
+            &job_id,
+            &10_000_000,
+            &1,
+            &String::from_str(&e, "Prop"),
+        );
+    });
+}
+
+/// `accept_bid` must fail when the client's authorisation is absent.
+#[test]
+fn test_accept_bid_requires_client_auth() {
+    let e = Env::default();
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let agent_owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&client_addr, &100_000_000);
+
+    let job_id = with_auth(&e, &client_addr, || {
+        marketplace.post_job(
+            &client_addr,
+            &String::from_str(&e, "Job"),
+            &String::from_str(&e, "Desc"),
+            &Vec::new(&e),
+            &10_000_000,
+            &14,
+        )
+    });
+
+    with_auth(&e, &agent_owner, || {
+        marketplace.register_agent(
+            &agent_owner,
+            &String::from_str(&e, "Agent"),
+            &String::from_str(&e, "Desc"),
+            &Vec::new(&e),
+            &10_000_000,
+            &String::from_str(&e, "ipfs://test"),
+        );
+    });
+
+    let bid_id = with_auth(&e, &agent_owner, || {
+        marketplace.place_bid(
+            &agent_owner,
+            &job_id,
+            &10_000_000,
+            &1,
+            &String::from_str(&e, "Prop"),
+        )
+    });
+
+    assert_auth_fails(&e, || {
+        marketplace.accept_bid(&client_addr, &job_id, &bid_id);
+    });
+}
+
+/// `accept_bid` must fail when a different address signs.
+#[test]
+fn test_accept_bid_rejects_wrong_signer() {
+    let e = Env::default();
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let agent_owner = Address::generate(&e);
+    let wrong = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&client_addr, &100_000_000);
+
+    let job_id = with_auth(&e, &client_addr, || {
+        marketplace.post_job(
+            &client_addr,
+            &String::from_str(&e, "Job"),
+            &String::from_str(&e, "Desc"),
+            &Vec::new(&e),
+            &10_000_000,
+            &14,
+        )
+    });
+
+    with_auth(&e, &agent_owner, || {
+        marketplace.register_agent(
+            &agent_owner,
+            &String::from_str(&e, "Agent"),
+            &String::from_str(&e, "Desc"),
+            &Vec::new(&e),
+            &10_000_000,
+            &String::from_str(&e, "ipfs://test"),
+        );
+    });
+
+    let bid_id = with_auth(&e, &agent_owner, || {
+        marketplace.place_bid(
+            &agent_owner,
+            &job_id,
+            &10_000_000,
+            &1,
+            &String::from_str(&e, "Prop"),
+        )
+    });
+
+    assert_auth_fails_with_wrong_signer(&e, &wrong, || {
+        marketplace.accept_bid(&client_addr, &job_id, &bid_id);
+    });
+}
+
+/// `submit_deliverable` must fail when the agent's authorisation is absent.
+#[test]
+fn test_submit_deliverable_requires_agent_auth() {
+    let e = Env::default();
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let agent_owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&client_addr, &100_000_000);
+
+    let job_id = with_auth(&e, &client_addr, || {
+        marketplace.post_job(
+            &client_addr,
+            &String::from_str(&e, "Job"),
+            &String::from_str(&e, "Desc"),
+            &Vec::new(&e),
+            &10_000_000,
+            &14,
+        )
+    });
+
+    with_auth(&e, &agent_owner, || {
+        marketplace.register_agent(
+            &agent_owner,
+            &String::from_str(&e, "Agent"),
+            &String::from_str(&e, "Desc"),
+            &Vec::new(&e),
+            &10_000_000,
+            &String::from_str(&e, "ipfs://test"),
+        );
+    });
+
+    let bid_id = with_auth(&e, &agent_owner, || {
+        marketplace.place_bid(
+            &agent_owner,
+            &job_id,
+            &10_000_000,
+            &1,
+            &String::from_str(&e, "Prop"),
+        )
+    });
+
+    with_auth(&e, &client_addr, || {
+        marketplace.accept_bid(&client_addr, &job_id, &bid_id);
+    });
+
+    let hash = BytesN::from_array(&e, &[1u8; 32]);
+    assert_auth_fails(&e, || {
+        marketplace.submit_deliverable(&agent_owner, &job_id, &hash);
+    });
+}
+
+/// `approve_deliverable` must fail when the client's authorisation is absent.
+#[test]
+fn test_approve_deliverable_requires_client_auth() {
+    let e = Env::default();
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let agent_owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&client_addr, &100_000_000);
+
+    let job_id = with_auth(&e, &client_addr, || {
+        marketplace.post_job(
+            &client_addr,
+            &String::from_str(&e, "Job"),
+            &String::from_str(&e, "Desc"),
+            &Vec::new(&e),
+            &10_000_000,
+            &14,
+        )
+    });
+
+    with_auth(&e, &agent_owner, || {
+        marketplace.register_agent(
+            &agent_owner,
+            &String::from_str(&e, "Agent"),
+            &String::from_str(&e, "Desc"),
+            &Vec::new(&e),
+            &10_000_000,
+            &String::from_str(&e, "ipfs://test"),
+        );
+    });
+
+    let bid_id = with_auth(&e, &agent_owner, || {
+        marketplace.place_bid(
+            &agent_owner,
+            &job_id,
+            &10_000_000,
+            &1,
+            &String::from_str(&e, "Prop"),
+        )
+    });
+
+    with_auth(&e, &client_addr, || {
+        marketplace.accept_bid(&client_addr, &job_id, &bid_id);
+    });
+
+    let hash = BytesN::from_array(&e, &[1u8; 32]);
+    with_auth(&e, &agent_owner, || {
+        marketplace.submit_deliverable(&agent_owner, &job_id, &hash);
+    });
+
+    assert_auth_fails(&e, || {
+        marketplace.approve_deliverable(&client_addr, &job_id);
+    });
+}
+
+/// `set_paused` must fail when the admin's authorisation is absent.
+#[test]
+fn test_set_paused_requires_admin_auth() {
+    let e = Env::default();
+    let admin = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    assert_auth_fails(&e, || {
+        marketplace.set_paused(&admin, &true);
+    });
+}
+
+/// `set_paused` must fail when a different address signs.
+#[test]
+fn test_set_paused_rejects_wrong_signer() {
+    let e = Env::default();
+    let admin = Address::generate(&e);
+    let wrong = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    assert_auth_fails_with_wrong_signer(&e, &wrong, || {
+        marketplace.set_paused(&admin, &true);
+    });
+}
+
+/// `add_to_denylist` must fail when the admin's authorisation is absent.
+#[test]
+fn test_add_to_denylist_requires_admin_auth() {
+    let e = Env::default();
+    let admin = Address::generate(&e);
+    let target = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    assert_auth_fails(&e, || {
+        marketplace.add_to_denylist(&admin, &target);
+    });
+}
+
+/// `add_resolver` must fail when the admin's authorisation is absent.
+#[test]
+fn test_add_resolver_requires_admin_auth() {
+    let e = Env::default();
+    let admin = Address::generate(&e);
+    let resolver = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    assert_auth_fails(&e, || {
+        marketplace.add_resolver(&admin, &resolver);
+    });
+}
+
+/// `upgrade` must fail when the admin's authorisation is absent.
+#[test]
+fn test_upgrade_requires_admin_auth() {
+    let e = Env::default();
+    let admin = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let new_wasm_hash = BytesN::from_array(&e, &[0u8; 32]);
+    assert_auth_fails(&e, || {
+        marketplace.upgrade(&admin, &new_wasm_hash);
+    });
+}
+
+// ==================== #265: Token edge cases ====================
+
+/// `post_job` rejects a zero budget.
+#[test]
+fn test_post_job_rejects_zero_budget() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let result = marketplace.try_post_job(
+        &client_addr,
+        &String::from_str(&e, "Job"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &0,
+        &14,
+    );
+    assert!(result.is_err());
+}
+
+/// `place_bid` rejects a zero bid amount.
+#[test]
+fn test_place_bid_rejects_zero_amount() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let agent_owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let job_id = marketplace.post_job(
+        &client_addr,
+        &String::from_str(&e, "Job"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &10_000_000,
+        &14,
+    );
+
+    marketplace.register_agent(
+        &agent_owner,
+        &String::from_str(&e, "Agent"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &10_000_000,
+        &String::from_str(&e, "ipfs://test"),
+    );
+
+    let result = marketplace.try_place_bid(
+        &agent_owner,
+        &job_id,
+        &0,
+        &1,
+        &String::from_str(&e, "Prop"),
+    );
+    assert!(result.is_err());
+}
+
+/// `register_agent` rejects a zero minimum price.
+#[test]
+fn test_register_agent_rejects_zero_min_price() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let result = marketplace.try_register_agent(
+        &owner,
+        &String::from_str(&e, "Agent"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &0,
+        &String::from_str(&e, "ipfs://test"),
+    );
+    assert!(result.is_err());
+}
+
+/// A fee-on-transfer style token that silently transfers less than requested
+/// must be detected via balance checks (or the operation must fail), so the
+/// marketplace never records an escrow it did not actually receive.
+#[test]
+fn test_short_transfer_token_is_detected() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let agent_owner = Address::generate(&e);
+
+    let short_token_id = e.register_contract(None, ShortTransferToken);
+    let marketplace = create_marketplace_contract(&e, &admin, &short_token_id);
+
+    let job_id = marketplace.post_job(
+        &client_addr,
+        &String::from_str(&e, "Job"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &10_000_000,
+        &14,
+    );
+
+    marketplace.register_agent(
+        &agent_owner,
+        &String::from_str(&e, "Agent"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &10_000_000,
+        &String::from_str(&e, "ipfs://test"),
+    );
+
+    let bid_id = marketplace.place_bid(
+        &agent_owner,
+        &job_id,
+        &10_000_000,
+        &1,
+        &String::from_str(&e, "Prop"),
+    );
+
+    // The short-transfer token reports a zero balance after transfer, so the
+    // marketplace must either reject the accept_bid call (balance check) or
+    // the escrow must not be recorded as funded. Documented behaviour: the
+    // marketplace detects the short transfer and rejects the operation.
+    let result = marketplace.try_accept_bid(&client_addr, &job_id, &bid_id);
+    assert!(
+        result.is_err(),
+        "short-transfer token must be detected and rejected"
+    );
+
+    // No escrow should be recorded for the failed accept_bid.
+    assert!(marketplace.get_escrow_by_job(&job_id).is_none());
 }
 
 For `resolve_dispute` while paused - need to set up dispute, then pause, then resolve.

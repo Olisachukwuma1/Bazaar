@@ -75,21 +75,37 @@ fn budget_per_entrypoint_within_mainnet_limits() {
         market.initialize(
             &admin,
             &usdc,
-            &100,         // platform_fee_bps (1%)
-            &10_000_000,  // min_job_budget (1 USDC)
-            &30,          // max_job_deadline_days
-            &7,           // dispute_window_days
-            &0,           // min_agent_reputation
-            &admin,       // platform_fee_recipient
-            &admin,       // dispute_resolver
-            &0,           // min_agent_reputation_to_bid
-            &200,         // platform_fee_bps_dispute (2%)
-            &30,          // escrow_expiry_days
-            &Vec::new(&env),
-            &false,
-            &50,          // max_bids_per_job
+            &100,             // platform_fee_bps (1%)
+            &10_000_000,      // min_job_budget (1 USDC)
+            &1_000_000_000,   // max_job_budget
+            &10_000_000_000,  // max_total_escrow
+            &30,              // max_job_deadline_days
+            &7,               // dispute_window_days
+            &0,               // min_agent_reputation
+            &admin,           // platform_fee_recipient
+            &admin,           // dispute_resolver
+            &0,               // min_agent_reputation_to_bid
+            &200,             // platform_fee_bps_dispute (2%)
+            &30,              // escrow_expiry_days
+            &Vec::new(&env),  // skill_verifiers
+            &false,           // require_skill_verification
+            &50,              // max_bids_per_job
+            &14,              // resolution_deadline_days
         )
     });
+
+    // #265: zero-amount budgets must be rejected before any token movement.
+    let zero_budget_err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        market.post_job(
+            &client,
+            &String::from_str(&env, "Zero"),
+            &String::from_str(&env, "Zero budget job"),
+            &skills(&env),
+            &0,
+            &7,
+        )
+    }));
+    assert!(zero_budget_err.is_err(), "zero-amount job budget must be rejected");
 
     measure(&env, "register_agent", || {
         market.register_agent(
@@ -198,6 +214,32 @@ fn budget_per_entrypoint_within_mainnet_limits() {
     measure(&env, "add_to_denylist", || market.add_to_denylist(&admin, &Address::generate(&env)));
     measure(&env, "get_all_jobs", || market.get_all_jobs(&0, &50));
     measure(&env, "get_all_agents", || market.get_all_agents(&0, &50));
+
+    // #265: zero-amount bids and zero-amount treasury flows must be rejected.
+    let zero_bid_job = market.post_job(
+        &client,
+        &String::from_str(&env, "ZeroBid"),
+        &String::from_str(&env, "Job for zero bid check"),
+        &skills(&env),
+        &budget,
+        &7,
+    );
+    let zero_bid_err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        market.place_bid(
+            &agent,
+            &zero_bid_job,
+            &0,
+            &5,
+            &String::from_str(&env, "zero"),
+            &0,
+        )
+    }));
+    assert!(zero_bid_err.is_err(), "zero-amount bid must be rejected");
+
+    let zero_withdraw_err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        market.withdraw_treasury(&admin, &0)
+    }));
+    assert!(zero_withdraw_err.is_err(), "zero-amount treasury withdrawal must be rejected");
 }
 
 /// Asserts that a measured cost stays under `HEAVY_LIMIT_PCT` of the mainnet
