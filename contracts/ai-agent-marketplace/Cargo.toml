@@ -13,9 +13,41 @@ soroban-token-sdk = "21.7.7"
 
 [dev-dependencies]
 soroban-sdk = { version = "21.7.7", features = ["alloc", "testutils"] }
+libfuzzer-sys = "0.4"
 
 [lints.clippy]
 unwrap_used = "deny"
+
+# Fuzzing targets for the money paths (fee math, split resolution, bid placement).
+# Build/run with `cargo +nightly fuzz run <target>` from this directory.
+[[bin]]
+name = "fuzz_fee_math"
+path = "fuzz/fuzz_targets/fee_math.rs"
+test = false
+bench = false
+doc = false
+required-features = ["fuzzing"]
+
+[[bin]]
+name = "fuzz_split_resolution"
+path = "fuzz/fuzz_targets/split_resolution.rs"
+test = false
+bench = false
+doc = false
+required-features = ["fuzzing"]
+
+[[bin]]
+name = "fuzz_bid_placement"
+path = "fuzz/fuzz_targets/bid_placement.rs"
+test = false
+bench = false
+doc = false
+required-features = ["fuzzing"]
+
+[features]
+# Enables the fuzz target binaries; kept off by default so normal builds/tests
+# do not require the nightly toolchain or libfuzzer.
+fuzzing = []
 
 # Deterministic release profile for reproducible WASM builds.
 # Build with `cargo build --locked --release --target wasm32-unknown-unknown`.

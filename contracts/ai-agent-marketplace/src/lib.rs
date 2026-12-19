@@ -80,6 +80,8 @@ pub enum JobStatus {
     Disputed,
     Cancelled,
     Refunded,
+    /// #253: An open job whose deadline elapsed without being accepted.
+    Expired,
 }
 
 #[contracttype]
@@ -2527,6 +2529,110 @@ impl AiAgentMarketplace {
             .unwrap_or(Vec::new(&env))
     }
 
+    /// #253: Permissionless, idempotent expiry sweep for open jobs.
+    ///
+    /// Anyone may call this after `job.deadline` for a job that is still
+    /// `JobStatus::Open`.  The job is marked `Expired` *before* any token
+    /// transfer, so a second call fails with `JobNotOpen` (idempotent).
+    ///
+    /// Effects:
+    ///   - Refunds any pre-funded amount (escrow or budget held by the
+    ///     contract) to `job.client`.
+    ///   - Optionally pays a small keeper reward, taken from accrued platform
+    ///     fees, to the caller.
+    ///   - Releases the locked-escrow accounting.
+    ///
+    /// #118: refund path — allowed while the contract is paused.
+    pub fn expire_job(env: Env, job_id: u64) -> Result<(), Error> {
+        Self::extend_instance_ttl(&env);
+
+        let config = Self::get_config(&env)?;
+        let mut job = Self::get_job(&env, job_id)?;
+
+        // Only open jobs can expire; this also makes the call idempotent.
+        if job.status != JobStatus::Open {
+            return Err(Error::JobNotOpen);
+        }
+
+        // Must be strictly after the deadline.
+        if env.ledger().timestamp() <= job.deadline {
+            return Err(Error::DeadlineNotReached);
+        }
+
+        // Determine the pre-funded amount held by the contract.
+        let escrow_id: Option<u64> = env.storage().instance()
+            .get(&DataKey::EscrowByJob(job_id));
+        let mut escrow: Option<Escrow> = match escrow_id {
+            Some(id) => Some(Self::get_escrow(&env, id)?),
+            None => None,
+        };
+        let refund_amount: i128 = match &escrow {
+            Some(e) if e.status == EscrowStatus::Funded => e.amount,
+            _ => job.escrow_amount.max(0),
+        };
+
+        // ===== CHECKS-EFFECTS-INTERACTIONS =====
+        // All validation above; all state writes below; token transfers last.
+
+        // ----- Effects: write all state before any external call -----
+        job.status = JobStatus::Expired;
+        env.storage().instance().set(&DataKey::Job(job_id), &job);
+
+        if let Some(ref mut e) = escrow {
+            if e.status == EscrowStatus::Funded {
+                e.status = EscrowStatus::Refunded;
+                e.released_at = Some(env.ledger().timestamp());
+                if let Some(id) = escrow_id {
+                    env.storage().instance().set(&DataKey::Escrow(id), &e.clone());
+                }
+            }
+        }
+
+        // Release the locked-escrow accounting.
+        let mut updated_config = config.clone();
+        if refund_amount > 0 {
+            updated_config.total_locked_escrow =
+                (updated_config.total_locked_escrow - refund_amount).max(0);
+        }
+
+        // Optional keeper reward, taken from accrued platform fees.
+        let mut keeper_reward: i128 = 0;
+        if let Some(caller) = env.invoker() {
+            let mut stats = Self::get_platform_stats(&env)?;
+            let max_reward = stats.total_fees_collected.min(KEEPER_REWARD_CAP);
+            if max_reward > 0 {
+                keeper_reward = max_reward;
+                stats.total_fees_collected -= keeper_reward;
+                env.storage().instance().set(&DataKey::PlatformStats, &stats);
+            }
+        }
+
+        env.storage().instance().set(&DataKey::Config, &updated_config);
+        Self::extend_instance_ttl(&env);
+
+        // ----- Interactions: token transfers last -----
+        let usdc_client = TokenClient::new(&env, &config.usdc_token);
+        if refund_amount > 0 {
+            Self::payout_or_claim(&env, &config, job_id, &job.client, refund_amount);
+        }
+        if keeper_reward > 0 {
+            if let Some(caller) = env.invoker() {
+                usdc_client.transfer(
+                    &env.current_contract_address(),
+                    &caller,
+                    &keeper_reward,
+                );
+            }
+        }
+
+        env.events().publish(
+            (symbol_short!("expire"), job_id),
+            (job_id, job.client.clone(), refund_amount, keeper_reward),
+        );
+
+        Ok(())
+    }
+
     /// #172: Keeper entrypoint — bump the TTL of a job and its escrow.
     ///
     /// Anyone may call this to keep long-running escrows alive on mainnet.
@@ -3193,6 +3299,9 @@ impl AiAgentMarketplace {
         }
         Ok(())
     }
+
+    /// #253: Cap on the keeper reward paid from accrued platform fees.
+    const KEEPER_REWARD_CAP: i128 = 1_000_000;
 
     /// #172: Extend the contract instance TTL.  Called on every entrypoint so
     /// the instance never expires while the contract is in use.

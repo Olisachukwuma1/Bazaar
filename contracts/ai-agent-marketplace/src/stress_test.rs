@@ -167,3 +167,152 @@ fn stress_combined_many_bidders_and_many_jobs() {
         "client should have exactly the created number of jobs"
     );
 }
+
+/// Deterministic xorshift PRNG so the randomised invariant test is reproducible.
+struct XorShift64(u64);
+
+impl XorShift64 {
+    fn new(seed: u64) -> Self {
+        Self(if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed })
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn next_u32(&mut self, bound: u32) -> u32 {
+        (self.next_u64() % (bound as u64)) as u32
+    }
+}
+
+/// Core solvency invariant: the contract's token balance must always equal the
+/// sum of live escrows plus accrued fees.
+#[test]
+fn invariant_token_balance_equals_escrows_plus_fees() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (client, contract_id) = setup_marketplace(&env);
+
+    // Track the expected contract token balance independently of the contract.
+    let mut expected_balance: i128 = 0;
+
+    // Bounded, deterministic randomised sequence of lifecycle operations.
+    let mut rng = XorShift64::new(0xC0FF_EE12_3456_789A);
+    let steps: u32 = 120;
+
+    let mut live_jobs: Vec<(u64, Address, i128)> = Vec::new(&env);
+    let mut step_count: u32 = 0;
+
+    for _ in 0..steps {
+        bounded_inc(&mut step_count, MAX_LOOP_ITERATIONS, "invariant lifecycle");
+
+        let action = rng.next_u32(8);
+        match action {
+            0 => {
+                // Post a new job (no funds move yet).
+                let title = String::from_str(&env, "invariant-job");
+                let job_id = create_job_with_index(&env, &contract_id, &client, &title, step_count);
+                let budget = 1_000 + (rng.next_u32(5_000) as i128);
+                live_jobs.push_back((job_id, client.clone(), budget));
+            }
+            1 => {
+                // Place a bid on a live job (no funds move yet).
+                if !live_jobs.is_empty() {
+                    let idx = rng.next_u32(live_jobs.len()) as u32;
+                    let (job_id, _c, _b) = live_jobs.get(idx).unwrap();
+                    let bidder = Address::generate(&env);
+                    let amount = 500 + (rng.next_u32(2_000) as i128);
+                    place_bid(&env, &contract_id, &job_id, &bidder, amount);
+                }
+            }
+            2 => {
+                // Accept a bid: client escrows the bid amount into the contract.
+                if !live_jobs.is_empty() {
+                    let idx = rng.next_u32(live_jobs.len()) as u32;
+                    let (job_id, _c, _b) = live_jobs.get(idx).unwrap();
+                    let bidder = Address::generate(&env);
+                    let amount = 500 + (rng.next_u32(2_000) as i128);
+                    let bid_id = place_bid(&env, &contract_id, &job_id, &bidder, amount);
+                    accept_bid(&env, &contract_id, &job_id, &bid_id);
+                    expected_balance += amount;
+                }
+            }
+            3 => {
+                // Submit deliverable (no funds move).
+                if !live_jobs.is_empty() {
+                    let idx = rng.next_u32(live_jobs.len()) as u32;
+                    let (job_id, _c, _b) = live_jobs.get(idx).unwrap();
+                    let job = get_job(&env, &contract_id, &job_id);
+                    if job.status == JobStatus::InProgress {
+                        submit_deliverable(&env, &contract_id, &job_id);
+                    }
+                }
+            }
+            4 => {
+                // Approve: escrow is released to the freelancer, fee accrues.
+                if !live_jobs.is_empty() {
+                    let idx = rng.next_u32(live_jobs.len()) as u32;
+                    let (job_id, _c, _b) = live_jobs.get(idx).unwrap();
+                    let job = get_job(&env, &contract_id, &job_id);
+                    if job.status == JobStatus::Submitted {
+                        let escrow = job.budget;
+                        let fee = (escrow * FEE_BPS) / 10_000;
+                        approve_deliverable(&env, &contract_id, &job_id);
+                        // Escrow leaves the contract; fee remains accrued.
+                        expected_balance -= escrow - fee;
+                    }
+                }
+            }
+            5 => {
+                // Cancel an open job (no funds escrowed yet).
+                if !live_jobs.is_empty() {
+                    let idx = rng.next_u32(live_jobs.len()) as u32;
+                    let (job_id, _c, _b) = live_jobs.get(idx).unwrap();
+                    let job = get_job(&env, &contract_id, &job_id);
+                    if job.status == JobStatus::Open {
+                        cancel_job(&env, &contract_id, &job_id);
+                    }
+                }
+            }
+            6 => {
+                // Expire an open job past its deadline (no funds escrowed yet).
+                if !live_jobs.is_empty() {
+                    let idx = rng.next_u32(live_jobs.len()) as u32;
+                    let (job_id, _c, _b) = live_jobs.get(idx).unwrap();
+                    let job = get_job(&env, &contract_id, &job_id);
+                    if job.status == JobStatus::Open {
+                        env.ledger().set_timestamp(job.deadline + 1);
+                        expire_job(&env, &contract_id, &job_id);
+                    }
+                }
+            }
+            _ => {
+                // Withdraw accrued fees (fees leave the contract).
+                let accrued = get_accrued_fees(&env, &contract_id);
+                if accrued > 0 {
+                    withdraw_fees(&env, &contract_id);
+                    expected_balance -= accrued;
+                }
+            }
+        }
+
+        // Assertion after each step: token balance == live escrows + accrued fees.
+        let actual_balance = token_balance(&env, &contract_id);
+        assert_eq!(
+            actual_balance, expected_balance,
+            "solvency invariant violated at step {}",
+            step_count
+        );
+    }
+
+    assert!(
+        step_count <= MAX_LOOP_ITERATIONS,
+        "invariant lifecycle loop exceeded documented bound"
+    );
+}
