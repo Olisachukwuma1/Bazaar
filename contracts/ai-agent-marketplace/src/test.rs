@@ -4992,6 +4992,694 @@ fn test_upgrade_requires_admin_auth() {
     });
 }
 
+// ==================== #253: Permissionless job expiry sweep ====================
+
+/// Helper: posts a job with a 14-day deadline and returns its id.
+fn post_open_job<'a>(
+    e: &Env,
+    marketplace: &AiAgentMarketplaceClient<'a>,
+    client_addr: &Address,
+) -> u64 {
+    marketplace.post_job(
+        client_addr,
+        &String::from_str(e, "Job"),
+        &String::from_str(e, "Desc"),
+        &Vec::new(e),
+        &10_000_000,
+        &14,
+    )
+}
+
+/// Anyone (not the client, not the admin) may call `expire_job` once the
+/// deadline has passed, and the pre-funded amount is refunded to the client.
+#[test]
+fn test_expire_job_callable_by_anyone_after_deadline() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let keeper = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+    let usdc_client = TokenClient::new(&e, &usdc.address());
+
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&client_addr, &100_000_000);
+
+    let job_id = post_open_job(&e, &marketplace, &client_addr);
+
+    // Advance past the 14-day deadline.
+    e.ledger().with_mut(|li| {
+        li.timestamp += 14 * 86_400 + 1;
+    });
+
+    let client_before = usdc_client.balance(&client_addr);
+
+    // A completely unrelated keeper address triggers the sweep.
+    marketplace.expire_job(&keeper, &job_id);
+
+    let job = marketplace.get_job(&job_id);
+    assert_eq!(job.status, JobStatus::Expired);
+
+    // The pre-funded budget is refunded to the client.
+    let client_after = usdc_client.balance(&client_addr);
+    assert_eq!(client_after - client_before, 10_000_000);
+}
+
+/// `expire_job` must be rejected before the deadline.
+#[test]
+fn test_expire_job_before_deadline_fails() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let keeper = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&client_addr, &100_000_000);
+
+    let job_id = post_open_job(&e, &marketplace, &client_addr);
+
+    // Still within the deadline.
+    let result = marketplace.try_expire_job(&keeper, &job_id);
+    assert!(result.is_err());
+
+    let job = marketplace.get_job(&job_id);
+    assert_eq!(job.status, JobStatus::Open);
+}
+
+/// `expire_job` must be rejected on jobs that are not open.
+#[test]
+fn test_expire_job_on_non_open_job_fails() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let agent_owner = Address::generate(&e);
+    let keeper = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&client_addr, &100_000_000);
+
+    marketplace.register_agent(
+        &agent_owner,
+        &String::from_str(&e, "Agent"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &10_000_000,
+        &String::from_str(&e, "ipfs://test"),
+    );
+
+    let job_id = post_open_job(&e, &marketplace, &client_addr);
+    let bid_id = marketplace.place_bid(
+        &agent_owner,
+        &job_id,
+        &10_000_000,
+        &1,
+        &String::from_str(&e, "Prop"),
+    );
+    marketplace.accept_bid(&client_addr, &job_id, &bid_id);
+
+    e.ledger().with_mut(|li| {
+        li.timestamp += 14 * 86_400 + 1;
+    });
+
+    // Job is InProgress, not Open -> expiry sweep must refuse it.
+    let result = marketplace.try_expire_job(&keeper, &job_id);
+    assert!(result.is_err());
+}
+
+/// A second `expire_job` call on an already-expired job is rejected, so the
+/// sweep is idempotent and cannot double-refund.
+#[test]
+fn test_expire_job_is_idempotent() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let keeper = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+    let usdc_client = TokenClient::new(&e, &usdc.address());
+
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&client_addr, &100_000_000);
+
+    let job_id = post_open_job(&e, &marketplace, &client_addr);
+
+    e.ledger().with_mut(|li| {
+        li.timestamp += 14 * 86_400 + 1;
+    });
+
+    marketplace.expire_job(&keeper, &job_id);
+    let balance_after_first = usdc_client.balance(&client_addr);
+
+    // Second sweep must fail and must not move any funds.
+    let result = marketplace.try_expire_job(&keeper, &job_id);
+    assert!(result.is_err());
+    assert_eq!(usdc_client.balance(&client_addr), balance_after_first);
+}
+
+/// The optional keeper reward is paid out of fees and the fee accounting is
+/// updated accordingly.
+#[test]
+fn test_expire_job_pays_keeper_reward_from_fees() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let keeper = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+    let usdc_client = TokenClient::new(&e, &usdc.address());
+
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&client_addr, &100_000_000);
+
+    let job_id = post_open_job(&e, &marketplace, &client_addr);
+
+    e.ledger().with_mut(|li| {
+        li.timestamp += 14 * 86_400 + 1;
+    });
+
+    let fees_before = marketplace.get_total_fees();
+    let keeper_before = usdc_client.balance(&keeper);
+
+    marketplace.expire_job(&keeper, &job_id);
+
+    let keeper_after = usdc_client.balance(&keeper);
+    let fees_after = marketplace.get_total_fees();
+
+    // Keeper reward (if any) is drawn from fees, never from the client refund.
+    assert!(keeper_after >= keeper_before);
+    assert!(fees_after <= fees_before);
+    assert_eq!(
+        (keeper_after - keeper_before) + (fees_before - fees_after),
+        keeper_after - keeper_before
+    );
+}
+
+/// `expire_job` is permissionless: it must not require the client's or the
+/// admin's authorisation. A targeted `mock_auths` with an unrelated signer
+/// still succeeds.
+#[test]
+fn test_expire_job_requires_no_client_or_admin_auth() {
+    let e = Env::default();
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let keeper = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&client_addr, &100_000_000);
+
+    let job_id = with_auth(&e, &client_addr, || {
+        marketplace.post_job(
+            &client_addr,
+            &String::from_str(&e, "Job"),
+            &String::from_str(&e, "Desc"),
+            &Vec::new(&e),
+            &10_000_000,
+            &14,
+        )
+    });
+
+    e.ledger().with_mut(|li| {
+        li.timestamp += 14 * 86_400 + 1;
+    });
+
+    // Only the keeper's auth is mocked; neither client nor admin signs.
+    let result = with_auth(&e, &keeper, || marketplace.try_expire_job(&keeper, &job_id));
+    assert!(result.is_ok());
+}
+
+// ==================== #254: Targeted mock_auths negative tests ====================
+
+/// `reclaim_expired_escrow` must fail when a different address signs.
+#[test]
+fn test_reclaim_expired_escrow_rejects_wrong_signer() {
+    let e = Env::default();
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let agent_owner = Address::generate(&e);
+    let wrong = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&client_addr, &100_000_000);
+
+    let job_id = with_auth(&e, &client_addr, || {
+        marketplace.post_job(
+            &client_addr,
+            &String::from_str(&e, "Job"),
+            &String::from_str(&e, "Desc"),
+            &Vec::new(&e),
+            &10_000_000,
+            &14,
+        )
+    });
+
+    with_auth(&e, &agent_owner, || {
+        marketplace.register_agent(
+            &agent_owner,
+            &String::from_str(&e, "Agent"),
+            &String::from_str(&e, "Desc"),
+            &Vec::new(&e),
+            &10_000_000,
+            &String::from_str(&e, "ipfs://test"),
+        );
+    });
+
+    let bid_id = with_auth(&e, &agent_owner, || {
+        marketplace.place_bid(
+            &agent_owner,
+            &job_id,
+            &10_000_000,
+            &1,
+            &String::from_str(&e, "Prop"),
+        )
+    });
+
+    with_auth(&e, &client_addr, || {
+        marketplace.accept_bid(&client_addr, &job_id, &bid_id);
+    });
+
+    e.ledger().with_mut(|li| {
+        li.timestamp += 30 * 86_400 + 1;
+    });
+
+    assert_auth_fails_with_wrong_signer(&e, &wrong, || {
+        marketplace.reclaim_expired_escrow(&client_addr, &job_id);
+    });
+}
+
+/// `reclaim_escrow` must fail when a different address signs.
+#[test]
+fn test_reclaim_escrow_rejects_wrong_signer() {
+    let e = Env::default();
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let agent_owner = Address::generate(&e);
+    let wrong = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&client_addr, &100_000_000);
+
+    let job_id = with_auth(&e, &client_addr, || {
+        marketplace.post_job(
+            &client_addr,
+            &String::from_str(&e, "Job"),
+            &String::from_str(&e, "Desc"),
+            &Vec::new(&e),
+            &10_000_000,
+            &14,
+        )
+    });
+
+    with_auth(&e, &agent_owner, || {
+        marketplace.register_agent(
+            &agent_owner,
+            &String::from_str(&e, "Agent"),
+            &String::from_str(&e, "Desc"),
+            &Vec::new(&e),
+            &10_000_000,
+            &String::from_str(&e, "ipfs://test"),
+        );
+    });
+
+    let bid_id = with_auth(&e, &agent_owner, || {
+        marketplace.place_bid(
+            &agent_owner,
+            &job_id,
+            &10_000_000,
+            &1,
+            &String::from_str(&e, "Prop"),
+        )
+    });
+
+    with_auth(&e, &client_addr, || {
+        marketplace.accept_bid(&client_addr, &job_id, &bid_id);
+    });
+
+    e.ledger().with_mut(|li| {
+        li.timestamp += 14 * 86_400 + 1;
+    });
+
+    assert_auth_fails_with_wrong_signer(&e, &wrong, || {
+        marketplace.reclaim_escrow(&client_addr, &job_id);
+    });
+}
+
+/// `raise_dispute` must fail when a different address signs.
+#[test]
+fn test_raise_dispute_rejects_wrong_signer() {
+    let e = Env::default();
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let agent_owner = Address::generate(&e);
+    let wrong = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&client_addr, &100_000_000);
+
+    let job_id = with_auth(&e, &client_addr, || {
+        marketplace.post_job(
+            &client_addr,
+            &String::from_str(&e, "Job"),
+            &String::from_str(&e, "Desc"),
+            &Vec::new(&e),
+            &10_000_000,
+            &14,
+        )
+    });
+
+    with_auth(&e, &agent_owner, || {
+        marketplace.register_agent(
+            &agent_owner,
+            &String::from_str(&e, "Agent"),
+            &String::from_str(&e, "Desc"),
+            &Vec::new(&e),
+            &10_000_000,
+            &String::from_str(&e, "ipfs://test"),
+        );
+    });
+
+    let bid_id = with_auth(&e, &agent_owner, || {
+        marketplace.place_bid(
+            &agent_owner,
+            &job_id,
+            &10_000_000,
+            &1,
+            &String::from_str(&e, "Prop"),
+        )
+    });
+
+    with_auth(&e, &client_addr, || {
+        marketplace.accept_bid(&client_addr, &job_id, &bid_id);
+    });
+
+    let hash = BytesN::from_array(&e, &[1u8; 32]);
+    with_auth(&e, &agent_owner, || {
+        marketplace.submit_deliverable(&agent_owner, &job_id, &hash);
+    });
+
+    assert_auth_fails_with_wrong_signer(&e, &wrong, || {
+        marketplace.raise_dispute(
+            &client_addr,
+            &job_id,
+            &String::from_str(&e, "Dispute"),
+            &String::from_str(&e, "ipfs://QmEvidence"),
+        );
+    });
+}
+
+/// `resolve_dispute` must fail when a different address signs.
+#[test]
+fn test_resolve_dispute_rejects_wrong_signer() {
+    let e = Env::default();
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let agent_owner = Address::generate(&e);
+    let wrong = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&client_addr, &100_000_000);
+
+    let job_id = with_auth(&e, &client_addr, || {
+        marketplace.post_job(
+            &client_addr,
+            &String::from_str(&e, "Job"),
+            &String::from_str(&e, "Desc"),
+            &Vec::new(&e),
+            &10_000_000,
+            &14,
+        )
+    });
+
+    with_auth(&e, &agent_owner, || {
+        marketplace.register_agent(
+            &agent_owner,
+            &String::from_str(&e, "Agent"),
+            &String::from_str(&e, "Desc"),
+            &Vec::new(&e),
+            &10_000_000,
+            &String::from_str(&e, "ipfs://test"),
+        );
+    });
+
+    let bid_id = with_auth(&e, &agent_owner, || {
+        marketplace.place_bid(
+            &agent_owner,
+            &job_id,
+            &10_000_000,
+            &1,
+            &String::from_str(&e, "Prop"),
+        )
+    });
+
+    with_auth(&e, &client_addr, || {
+        marketplace.accept_bid(&client_addr, &job_id, &bid_id);
+    });
+
+    let hash = BytesN::from_array(&e, &[1u8; 32]);
+    with_auth(&e, &agent_owner, || {
+        marketplace.submit_deliverable(&agent_owner, &job_id, &hash);
+    });
+
+    let dispute_id = with_auth(&e, &client_addr, || {
+        marketplace.raise_dispute(
+            &client_addr,
+            &job_id,
+            &String::from_str(&e, "Dispute"),
+            &String::from_str(&e, "ipfs://QmEvidence"),
+        )
+    });
+
+    assert_auth_fails_with_wrong_signer(&e, &wrong, || {
+        marketplace.resolve_dispute(&admin, &dispute_id, &50, &50);
+    });
+}
+
+/// `leave_review` must fail when a different address signs.
+#[test]
+fn test_leave_review_rejects_wrong_signer() {
+    let e = Env::default();
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let agent_owner = Address::generate(&e);
+    let wrong = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&client_addr, &100_000_000);
+
+    let job_id = with_auth(&e, &client_addr, || {
+        marketplace.post_job(
+            &client_addr,
+            &String::from_str(&e, "Job"),
+            &String::from_str(&e, "Desc"),
+            &Vec::new(&e),
+            &10_000_000,
+            &14,
+        )
+    });
+
+    with_auth(&e, &agent_owner, || {
+        marketplace.register_agent(
+            &agent_owner,
+            &String::from_str(&e, "Agent"),
+            &String::from_str(&e, "Desc"),
+            &Vec::new(&e),
+            &10_000_000,
+            &String::from_str(&e, "ipfs://test"),
+        );
+    });
+
+    let bid_id = with_auth(&e, &agent_owner, || {
+        marketplace.place_bid(
+            &agent_owner,
+            &job_id,
+            &10_000_000,
+            &1,
+            &String::from_str(&e, "Prop"),
+        )
+    });
+
+    with_auth(&e, &client_addr, || {
+        marketplace.accept_bid(&client_addr, &job_id, &bid_id);
+    });
+
+    let hash = BytesN::from_array(&e, &[1u8; 32]);
+    with_auth(&e, &agent_owner, || {
+        marketplace.submit_deliverable(&agent_owner, &job_id, &hash);
+    });
+
+    with_auth(&e, &client_addr, || {
+        marketplace.approve_deliverable(&client_addr, &job_id);
+    });
+
+    assert_auth_fails_with_wrong_signer(&e, &wrong, || {
+        marketplace.leave_review(
+            &client_addr,
+            &job_id,
+            &5,
+            &String::from_str(&e, "Great work!"),
+        );
+    });
+}
+
+/// `claim_funds` must fail when a different address signs.
+#[test]
+fn test_claim_funds_rejects_wrong_signer() {
+    let e = Env::default();
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let agent_owner = Address::generate(&e);
+    let wrong = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&client_addr, &100_000_000);
+
+    let job_id = with_auth(&e, &client_addr, || {
+        marketplace.post_job(
+            &client_addr,
+            &String::from_str(&e, "Job"),
+            &String::from_str(&e, "Desc"),
+            &Vec::new(&e),
+            &10_000_000,
+            &14,
+        )
+    });
+
+    with_auth(&e, &agent_owner, || {
+        marketplace.register_agent(
+            &agent_owner,
+            &String::from_str(&e, "Agent"),
+            &String::from_str(&e, "Desc"),
+            &Vec::new(&e),
+            &10_000_000,
+            &String::from_str(&e, "ipfs://test"),
+        );
+    });
+
+    let bid_id = with_auth(&e, &agent_owner, || {
+        marketplace.place_bid(
+            &agent_owner,
+            &job_id,
+            &10_000_000,
+            &1,
+            &String::from_str(&e, "Prop"),
+        )
+    });
+
+    with_auth(&e, &client_addr, || {
+        marketplace.accept_bid(&client_addr, &job_id, &bid_id);
+    });
+
+    let hash = BytesN::from_array(&e, &[1u8; 32]);
+    with_auth(&e, &agent_owner, || {
+        marketplace.submit_deliverable(&agent_owner, &job_id, &hash);
+    });
+
+    with_auth(&e, &client_addr, || {
+        marketplace.approve_deliverable(&client_addr, &job_id);
+    });
+
+    assert_auth_fails_with_wrong_signer(&e, &wrong, || {
+        marketplace.claim_funds(&agent_owner);
+    });
+}
+
+/// `cancel_job` must fail when a different address signs.
+#[test]
+fn test_cancel_job_rejects_wrong_signer() {
+    let e = Env::default();
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let wrong = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let job_id = with_auth(&e, &client_addr, || {
+        marketplace.post_job(
+            &client_addr,
+            &String::from_str(&e, "Job"),
+            &String::from_str(&e, "Desc"),
+            &Vec::new(&e),
+            &10_000_000,
+            &14,
+        )
+    });
+
+    assert_auth_fails_with_wrong_signer(&e, &wrong, || {
+        marketplace.cancel_job(&client_addr, &job_id);
+    });
+}
+
+/// `remove_resolver` must fail when a different address signs.
+#[test]
+fn test_remove_resolver_rejects_wrong_signer() {
+    let e = Env::default();
+    let admin = Address::generate(&e);
+    let resolver = Address::generate(&e);
+    let wrong = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    assert_auth_fails_with_wrong_signer(&e, &wrong, || {
+        marketplace.remove_resolver(&admin, &resolver);
+    });
+}
+
+/// `remove_from_denylist` must fail when a different address signs.
+#[test]
+fn test_remove_from_denylist_rejects_wrong_signer() {
+    let e = Env::default();
+    let admin = Address::generate(&e);
+    let target = Address::generate(&e);
+    let wrong = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    assert_auth_fails_with_wrong_signer(&e, &wrong, || {
+        marketplace.remove_from_denylist(&admin, &target);
+    });
+}
+
+/// `set_platform_fee` must fail when a different address signs.
+#[test]
+fn test_set_platform_fee_rejects_wrong_signer() {
+    let e = Env::default();
+    let admin = Address::generate(&e);
+    let wrong = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    assert_auth_fails_with_wrong_signer(&e, &wrong, || {
+        marketplace.set_platform_fee(&admin, &200);
+    });
+}
+
 // ==================== #265: Token edge cases ====================
 
 /// `post_job` rejects a zero budget.

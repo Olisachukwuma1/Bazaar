@@ -311,3 +311,63 @@ pub fn snapshot_state(
 pub fn event_count(e: &Env) -> usize {
     e.events().all().len()
 }
+
+/// Advances the ledger sequence and timestamp past the given deadline (in seconds).
+pub fn advance_past_deadline(e: &Env, deadline: u64) {
+    let now = e.ledger().timestamp();
+    let target = if deadline >= now { deadline + 1 } else { now + 1 };
+    e.ledger().with_mut(|li| {
+        li.timestamp = target;
+        li.sequence_number = li.sequence_number.saturating_add(1);
+    });
+}
+
+/// Advances the ledger by `seconds` from the current timestamp.
+pub fn advance_time(e: &Env, seconds: u64) {
+    e.ledger().with_mut(|li| {
+        li.timestamp = li.timestamp.saturating_add(seconds);
+        li.sequence_number = li.sequence_number.saturating_add(1);
+    });
+}
+
+/// Returns the contract's balance of `usdc`.
+pub fn contract_token_balance(e: &Env, usdc: &Address, contract: &Address) -> i128 {
+    soroban_sdk::token::TokenClient::new(e, usdc).balance(contract)
+}
+
+/// Returns the balance of `usdc` held by `addr`.
+pub fn token_balance(e: &Env, usdc: &Address, addr: &Address) -> i128 {
+    soroban_sdk::token::TokenClient::new(e, usdc).balance(addr)
+}
+
+/// Computes the expected contract token balance: the sum of all live escrows
+/// (funded, not yet released/refunded) plus accrued platform fees.
+///
+/// `live_escrow_amounts` should contain the amounts still held in escrow for
+/// every job that has not been settled, and `accrued_fees` the total fees
+/// accrued by the contract (e.g. `platform_stats.total_fees`).
+pub fn expected_solvency_balance(live_escrow_amounts: &[i128], accrued_fees: i128) -> i128 {
+    let mut total: i128 = accrued_fees;
+    for amount in live_escrow_amounts {
+        total += *amount;
+    }
+    total
+}
+
+/// Asserts the core solvency invariant: the contract's token balance equals the
+/// sum of live escrows plus accrued fees.
+pub fn assert_solvency(
+    e: &Env,
+    usdc: &Address,
+    contract: &Address,
+    live_escrow_amounts: &[i128],
+    accrued_fees: i128,
+) {
+    let actual = contract_token_balance(e, usdc, contract);
+    let expected = expected_solvency_balance(live_escrow_amounts, accrued_fees);
+    assert_eq!(
+        actual, expected,
+        "solvency invariant violated: contract balance {} != escrows+fees {}",
+        actual, expected
+    );
+}

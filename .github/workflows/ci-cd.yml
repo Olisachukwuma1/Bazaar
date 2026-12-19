@@ -102,6 +102,61 @@ jobs:
       - name: Budget regression check
         run: cargo test --all budget -- --nocapture
 
+  # ========== FUZZING ==========
+  # Short, time-boxed fuzz run over the money paths (fee math, split
+  # resolution, bid placement). Uses the committed corpus under
+  # contracts/ai-agent-marketplace/fuzz/corpus so regressions are caught
+  # deterministically; each target is bounded to keep CI fast.
+  contract-fuzz:
+    name: Contract Fuzz (money paths)
+    needs: contract-check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: contracts/ai-agent-marketplace
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust nightly
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            target/
+          key: ${{ runner.os }}-cargo-fuzz-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      - name: Build fuzz targets
+        run: |
+          cargo fuzz build fee_math
+          cargo fuzz build split_resolution
+          cargo fuzz build bid_placement
+
+      - name: Fuzz fee math
+        run: cargo fuzz run fee_math -- -max_total_time=60
+
+      - name: Fuzz split resolution
+        run: cargo fuzz run split_resolution -- -max_total_time=60
+
+      - name: Fuzz bid placement
+        run: cargo fuzz run bid_placement -- -max_total_time=60
+
+      - name: Upload fuzz artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: contracts/ai-agent-marketplace/fuzz/artifacts/
+          retention-days: 7
+
   contract-optimize:
     name: Optimize WASM
     needs: contract-check
