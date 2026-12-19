@@ -17,6 +17,7 @@ pub const DEFAULT_MIN_AGENT_REPUTATION_TO_BID: u32 = 0;
 pub const DEFAULT_PLATFORM_FEE_BPS_DISPUTE: u32 = 200;
 pub const DEFAULT_ESCROW_EXPIRY_DAYS: u32 = 30;
 pub const DEFAULT_REQUIRE_SKILL_VERIFICATION: bool = false;
+pub const DEFAULT_REQUIRE_CANONICAL_SKILLS: bool = false;
 
 /// Creates a fresh Stellar asset contract (USDC stand-in) and returns its address.
 pub fn token(e: &Env) -> Address {
@@ -64,9 +65,75 @@ pub fn init_client(e: &Env, admin: &Address, usdc: &Address) -> AiAgentMarketpla
             &DEFAULT_ESCROW_EXPIRY_DAYS,
             &Vec::new(e),
             &DEFAULT_REQUIRE_SKILL_VERIFICATION,
+            &DEFAULT_REQUIRE_CANONICAL_SKILLS,
         )
         .expect("initialize");
     client
+}
+
+/// Demotes `verifier` as admin, so attestations they signed stop counting for bid gating.
+pub fn demote_verifier(
+    client: &AiAgentMarketplaceClient<'_>,
+    admin: &Address,
+    verifier: &Address,
+) {
+    client
+        .demote_verifier(admin, verifier)
+        .expect("demote_verifier");
+}
+
+/// Adds a canonical skill (with optional aliases) to the on-chain taxonomy as admin.
+pub fn add_canonical_skill(
+    e: &Env,
+    client: &AiAgentMarketplaceClient<'_>,
+    admin: &Address,
+    skill: &str,
+    aliases: &[&str],
+) {
+    let mut alias_vec = Vec::new(e);
+    for alias in aliases {
+        alias_vec.push_back(String::from_str(e, alias));
+    }
+    client
+        .add_canonical_skill(admin, &String::from_str(e, skill), &alias_vec)
+        .expect("add_canonical_skill");
+}
+
+/// Removes a canonical skill from the on-chain taxonomy as admin.
+pub fn remove_canonical_skill(
+    e: &Env,
+    client: &AiAgentMarketplaceClient<'_>,
+    admin: &Address,
+    skill: &str,
+) {
+    client
+        .remove_canonical_skill(admin, &String::from_str(e, skill))
+        .expect("remove_canonical_skill");
+}
+
+/// Reads the lifetime earnings counter for `agent`.
+pub fn agent_lifetime_earnings(client: &AiAgentMarketplaceClient<'_>, agent: &Address) -> i128 {
+    client.get_agent_lifetime_earnings(agent)
+}
+
+/// Reads the lifetime spend counter for `client_addr`.
+pub fn client_lifetime_spend(client: &AiAgentMarketplaceClient<'_>, client_addr: &Address) -> i128 {
+    client.get_client_lifetime_spend(client_addr)
+}
+
+/// Reads the cumulative platform volume for `token`.
+pub fn token_volume(client: &AiAgentMarketplaceClient<'_>, token: &Address) -> i128 {
+    client.get_token_volume(token)
+}
+
+/// Reads the cumulative platform fees collected for `token`.
+pub fn token_fees(client: &AiAgentMarketplaceClient<'_>, token: &Address) -> i128 {
+    client.get_token_fees(token)
+}
+
+/// Reads the revocation counter for `verifier`.
+pub fn verifier_revocations(client: &AiAgentMarketplaceClient<'_>, verifier: &Address) -> u32 {
+    client.get_verifier_revocations(verifier)
 }
 
 /// Registers an agent with a default name/description and returns its address.

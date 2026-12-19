@@ -1,6 +1,6 @@
 #![cfg(test)]
 
-use soroban_sdk::{testutils::Events, vec, Env, Symbol};
+use soroban_sdk::{testutils::Events, vec, Env, IntoVal, Symbol};
 
 use crate::{
     contract::{AiAgentMarketplace, AiAgentMarketplaceClient},
@@ -96,6 +96,87 @@ fn test_add_skill_verifier_emits_event() {
         (
             client.address.clone(),
             (Symbol::new(&env, "verifier_added"), verifier.clone()).into_val(&env),
+            verifier.clone().into_val(&env),
+        ),
+    ];
+    assert_eq!(events, expected);
+}
+
+#[test]
+fn test_demote_verifier_non_admin_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (client, admin) = init_client(&env);
+    let non_admin = token::create_user(&env, "non_admin");
+    let verifier = token::create_user(&env, "verifier");
+
+    client.add_skill_verifier(&admin, &verifier);
+
+    let result = client.try_demote_verifier(&non_admin, &verifier);
+    assert_eq!(result, Err(Ok(Error::Unauthorized)));
+
+    // Verifier must still be a member and not demoted.
+    assert!(client.get_skill_verifiers().contains(&verifier));
+    assert_eq!(client.get_verifier_revocation_count(&verifier), 0);
+}
+
+#[test]
+fn test_demote_verifier_unknown_address() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (client, admin) = init_client(&env);
+    let stranger = token::create_user(&env, "stranger");
+
+    // Demoting an address that was never a verifier must not succeed silently.
+    let result = client.try_demote_verifier(&admin, &stranger);
+    assert_eq!(result, Err(Ok(Error::NotVerifier)));
+
+    assert!(!client.get_skill_verifiers().contains(&stranger));
+    assert_eq!(client.get_verifier_revocation_count(&stranger), 0);
+}
+
+#[test]
+fn test_verifier_revocation_count_getter() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (client, admin) = init_client(&env);
+    let verifier = token::create_user(&env, "verifier");
+
+    // Unknown verifier starts at zero.
+    assert_eq!(client.get_verifier_revocation_count(&verifier), 0);
+
+    client.add_skill_verifier(&admin, &verifier);
+    assert_eq!(client.get_verifier_revocation_count(&verifier), 0);
+
+    client.demote_verifier(&admin, &verifier);
+    assert_eq!(client.get_verifier_revocation_count(&verifier), 1);
+
+    // Re-adding and demoting again increments the counter.
+    client.add_skill_verifier(&admin, &verifier);
+    client.demote_verifier(&admin, &verifier);
+    assert_eq!(client.get_verifier_revocation_count(&verifier), 2);
+}
+
+#[test]
+fn test_demote_verifier_emits_event() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (client, admin) = init_client(&env);
+    let verifier = token::create_user(&env, "verifier");
+
+    client.add_skill_verifier(&admin, &verifier);
+    client.demote_verifier(&admin, &verifier);
+
+    let events = env.events().all();
+    let expected = vec![
+        &env,
+        (
+            client.address.clone(),
+            (Symbol::new(&env, "verifier_demoted"), verifier.clone()).into_val(&env),
             verifier.clone().into_val(&env),
         ),
     ];

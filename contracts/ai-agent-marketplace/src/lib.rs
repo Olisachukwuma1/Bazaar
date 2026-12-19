@@ -41,6 +41,8 @@ pub struct Agent {
     pub rating_sum: u64,
     /// #120: Number of reviews counted in `rating_sum`.
     pub rating_count: u32,
+    /// #251: Lifetime earnings (fee-exclusive) credited to this agent.
+    pub lifetime_earnings: i128,
 }
 
 #[contracttype]
@@ -166,6 +168,8 @@ pub struct ClientStats {
     pub rating_count: u32,
     pub jobs_posted: u32,
     pub disputes: u32,
+    /// #251: Lifetime spend (fee-exclusive) by this client.
+    pub lifetime_spend: i128,
 }
 
 #[contracttype]
@@ -274,6 +278,9 @@ pub struct Config {
     pub default_bid_validity_days: u64,
     /// #133: Maximum validity, in days, a bid may be placed with.
     pub max_bid_validity_days: u64,
+    /// #250: When `true`, agents and jobs may only use skills present in the
+    /// admin-managed canonical taxonomy.
+    pub require_canonical_skills: bool,
 }
 
 #[contracttype]
@@ -318,6 +325,16 @@ pub enum DataKey {
     ResolverCounter,
     /// #142: Active (in-progress) job count per agent owner.
     ActiveJobs(Address),
+    /// #249: Per-verifier revocation counter.
+    VerifierRevocations(Address),
+    /// #249: Verifier demoted flag.
+    VerifierDemoted(Address),
+    /// #250: Canonical skill taxonomy (canonical name -> aliases).
+    SkillTaxonomy,
+    /// #252: Per-token cumulative volume.
+    TokenVolume(Address),
+    /// #252: Per-token cumulative fees.
+    TokenFees(Address),
 }
 
 #[contracttype]
@@ -333,6 +350,10 @@ pub struct PlatformStats {
     pub open_jobs: u32,
     /// #128: Number of agents whose `is_active` flag is `true`.
     pub active_agents: u32,
+    /// #252: Cumulative volume per token.
+    pub volume_by_token: Map<Address, i128>,
+    /// #252: Cumulative fees per token.
+    pub fees_by_token: Map<Address, i128>,
 }
 
 #[contracterror]
@@ -539,6 +560,7 @@ impl AiAgentMarketplace {
             max_active_jobs_per_agent: DEFAULT_MAX_ACTIVE_JOBS_PER_AGENT,
             default_bid_validity_days: DEFAULT_BID_VALIDITY_DAYS,
             max_bid_validity_days: DEFAULT_MAX_BID_VALIDITY_DAYS,
+            require_canonical_skills: false,
         };
 
         // #103 / #104: validate every field before persisting.
@@ -568,6 +590,8 @@ impl AiAgentMarketplace {
             avg_job_completion_time: 0,
             open_jobs: 0,
             active_agents: 0,
+            volume_by_token: Map::new(&env),
+            fees_by_token: Map::new(&env),
         };
         env.storage().instance().set(&DataKey::PlatformStats, &stats);
         env.storage().instance().set(&DataKey::IsPaused, &false);
@@ -691,6 +715,8 @@ impl AiAgentMarketplace {
         Self::extend_instance_ttl(&env);
 
         let config = Self::get_config(&env)?;
+        // #250: validate skills against the canonical taxonomy.
+        Self::validate_skills(&env, &config, &skills)?;
         if price_per_task < config.min_job_budget {
             return Err(Error::InvalidBudget);
         }
@@ -722,6 +748,8 @@ impl AiAgentMarketplace {
             // #120: exact reputation inputs.
             rating_sum: 0,
             rating_count: 0,
+            // #251: lifetime earnings.
+            lifetime_earnings: 0,
         };
 
         // Store agent
@@ -899,6 +927,10 @@ impl AiAgentMarketplace {
         if !config.skill_verifiers.contains(&verifier) {
             return Err(Error::VerifierNotAuthorized);
         }
+        // #249: demoted verifiers may no longer attest skills.
+        if Self::is_verifier_demoted(&env, &verifier) {
+            return Err(Error::VerifierNotAuthorized);
+        }
 
         let mut agent = Self::get_agent(&env, agent_id)?;
         if !agent.skills.contains(&skill) {
@@ -978,7 +1010,10 @@ impl AiAgentMarketplace {
         Self::ensure_not_denylisted(&env, &client)?;
 
         let config = Self::get_config(&env)?;
-        
+
+        // #250: validate required skills against the canonical taxonomy.
+        Self::validate_skills(&env, &config, &required_skills)?;
+
         if budget < config.min_job_budget {
             return Err(Error::InsufficientBudget);
         }
@@ -1168,7 +1203,7 @@ impl AiAgentMarketplace {
             // may bid; the `skills_verified` map is still shown on the agent
             // profile as a trust signal but does not gate participation.
             if config.require_skill_verification
-                && !agent.skills_verified.get(required_skill.clone()).unwrap_or(false)
+                && !Self::has_valid_attestation(&env, &agent, &required_skill)
             {
                 return Err(Error::SkillVerificationRequired);
             }
@@ -3020,6 +3055,9 @@ impl AiAgentMarketplace {
             }
             config.starting_reputation = rep;
         }
+        if let Some(flag) = require_canonical_skills {
+            config.require_canonical_skills = flag;
+        }
 
         // #103 / #104: validate the fully-applied config before persisting.
         Self::validate_config(&config)?;
@@ -3045,6 +3083,26 @@ impl AiAgentMarketplace {
         }
         config.treasury = treasury;
         env.storage().instance().set(&DataKey::Config, &config);
+        Ok(())
+    }
+
+    /// #250: Admin toggles canonical skill enforcement.
+    pub fn set_require_canonical_skills(
+        env: Env,
+        admin: Address,
+        require_canonical_skills: bool,
+    ) -> Result<(), Error> {
+        admin.require_auth();
+        let mut config = Self::get_config(&env)?;
+        if config.admin != admin {
+            return Err(Error::Unauthorized);
+        }
+        config.require_canonical_skills = require_canonical_skills;
+        env.storage().instance().set(&DataKey::Config, &config);
+        env.events().publish(
+            (symbol_short!("config_upd"), symbol_short!("canon_skl")),
+            (require_canonical_skills,),
+        );
         Ok(())
     }
 
@@ -3103,6 +3161,128 @@ impl AiAgentMarketplace {
         env.storage().instance().set(&DataKey::Config, &config);
 
         Ok(())
+    }
+
+    /// #249: Admin demotes a verifier.  Attestations signed by a demoted
+    /// verifier no longer count for bid gating.  Increments the per-verifier
+    /// revocation counter and emits a `verifier_demoted` event.
+    pub fn demote_verifier(env: Env, admin: Address, verifier: Address) -> Result<(), Error> {
+        admin.require_auth();
+        Self::extend_instance_ttl(&env);
+
+        let config = Self::get_config(&env)?;
+        if config.admin != admin {
+            return Err(Error::Unauthorized);
+        }
+
+        env.storage().instance().set(&DataKey::VerifierDemoted(verifier.clone()), &true);
+        let count: u32 = env.storage().instance()
+            .get(&DataKey::VerifierRevocations(verifier.clone()))
+            .unwrap_or(0);
+        let new_count = count.saturating_add(1);
+        env.storage().instance().set(&DataKey::VerifierRevocations(verifier.clone()), &new_count);
+
+        env.events().publish(
+            (symbol_short!("ver_demot"), verifier.clone()),
+            (verifier, new_count),
+        );
+        Ok(())
+    }
+
+    /// #249: Getter for the per-verifier revocation counter.
+    pub fn get_verifier_revocations(env: Env, verifier: Address) -> u32 {
+        env.storage().instance()
+            .get(&DataKey::VerifierRevocations(verifier))
+            .unwrap_or(0)
+    }
+
+    /// #250: Admin adds a canonical skill with optional aliases.
+    pub fn add_canonical_skill(
+        env: Env,
+        admin: Address,
+        skill: String,
+        aliases: Vec<String>,
+    ) -> Result<(), Error> {
+        admin.require_auth();
+        Self::extend_instance_ttl(&env);
+
+        let config = Self::get_config(&env)?;
+        if config.admin != admin {
+            return Err(Error::Unauthorized);
+        }
+
+        let mut taxonomy: Map<String, Vec<String>> = env.storage().instance()
+            .get(&DataKey::SkillTaxonomy)
+            .unwrap_or(Map::new(&env));
+        taxonomy.set(skill.clone(), aliases);
+        env.storage().instance().set(&DataKey::SkillTaxonomy, &taxonomy);
+
+        env.events().publish(
+            (symbol_short!("skill_add"), skill.clone()),
+            (skill,),
+        );
+        Ok(())
+    }
+
+    /// #250: Admin removes a canonical skill from the taxonomy.
+    pub fn remove_canonical_skill(env: Env, admin: Address, skill: String) -> Result<(), Error> {
+        admin.require_auth();
+        Self::extend_instance_ttl(&env);
+
+        let config = Self::get_config(&env)?;
+        if config.admin != admin {
+            return Err(Error::Unauthorized);
+        }
+
+        let mut taxonomy: Map<String, Vec<String>> = env.storage().instance()
+            .get(&DataKey::SkillTaxonomy)
+            .unwrap_or(Map::new(&env));
+        taxonomy.remove(skill.clone());
+        env.storage().instance().set(&DataKey::SkillTaxonomy, &taxonomy);
+
+        env.events().publish(
+            (symbol_short!("skill_rem"), skill.clone()),
+            (skill,),
+        );
+        Ok(())
+    }
+
+    /// #250: Getter for the canonical skill taxonomy.
+    pub fn get_skill_taxonomy(env: Env) -> Map<String, Vec<String>> {
+        env.storage().instance()
+            .get(&DataKey::SkillTaxonomy)
+            .unwrap_or(Map::new(&env))
+    }
+
+    /// #251: Getter for an agent's lifetime earnings.
+    pub fn get_agent_lifetime_earnings(env: Env, agent_id: u64) -> Result<i128, Error> {
+        let agent = Self::get_agent(&env, agent_id)?;
+        Ok(agent.lifetime_earnings)
+    }
+
+    /// #251: Getter for a client's lifetime spend.
+    pub fn get_client_lifetime_spend(env: Env, client: Address) -> i128 {
+        let stats = Self::get_client_stats_internal(&env, &client);
+        stats.lifetime_spend
+    }
+
+    /// #252: Getter for per-token cumulative volume and fees.
+    pub fn get_token_volume(env: Env, token: Address) -> (i128, i128) {
+        let stats = Self::get_platform_stats(&env).unwrap_or(PlatformStats {
+            total_agents: 0,
+            total_jobs: 0,
+            total_volume: 0,
+            total_fees_collected: 0,
+            total_disputes: 0,
+            avg_job_completion_time: 0,
+            open_jobs: 0,
+            active_agents: 0,
+            volume_by_token: Map::new(&env),
+            fees_by_token: Map::new(&env),
+        });
+        let volume = stats.volume_by_token.get(token.clone()).unwrap_or(0);
+        let fees = stats.fees_by_token.get(token).unwrap_or(0);
+        (volume, fees)
     }
 
     // ========== Helper Functions ==========
@@ -3294,7 +3474,13 @@ impl AiAgentMarketplace {
         let mut agent = Self::get_agent(env, agent_id)?;
         agent.total_jobs_completed = agent.total_jobs_completed.saturating_add(1);
         agent.total_earnings += agent_amount;
+        agent.lifetime_earnings = agent.lifetime_earnings.saturating_add(agent_amount);
         env.storage().instance().set(&DataKey::Agent(agent_id), &agent);
+
+        // #251: update client lifetime spend (fee-exclusive amount paid to agent).
+        let mut client_stats = Self::get_client_stats_internal(env, &job.client);
+        client_stats.lifetime_spend = client_stats.lifetime_spend.saturating_add(agent_amount);
+        env.storage().instance().set(&DataKey::ClientStats(job.client.clone()), &client_stats);
 
         // Update job: mark completed and stamp the completion time.
         job.status = JobStatus::Completed;
@@ -3309,6 +3495,10 @@ impl AiAgentMarketplace {
         stats.avg_job_completion_time =
             (stats.avg_job_completion_time * stats.total_jobs + elapsed) / (stats.total_jobs + 1);
         env.storage().instance().set(&DataKey::PlatformStats, &stats);
+
+        // #252: record per-token volume (fee-exclusive payout to agent).
+        let token = Self::get_config(env)?.usdc_token;
+        Self::record_token_volume(env, &token, agent_amount, 0);
 
         // Release the locked-escrow accounting now that funds have left.
         let mut config = Self::get_config(env)?;
@@ -3355,6 +3545,73 @@ impl AiAgentMarketplace {
             .get(&DataKey::Denylist)
             .unwrap_or(Map::new(env));
         denylist.get(address.clone()).unwrap_or(false)
+    }
+
+    /// #249: Returns `true` when the verifier has been demoted.
+    fn is_verifier_demoted(env: &Env, verifier: &Address) -> bool {
+        env.storage().instance()
+            .get(&DataKey::VerifierDemoted(verifier.clone()))
+            .unwrap_or(false)
+    }
+
+    /// #249: Returns `true` when the agent has a valid attestation for `skill`
+    /// signed by a verifier that has not been demoted.
+    fn has_valid_attestation(env: &Env, agent: &Agent, skill: &String) -> bool {
+        if !agent.skills_verified.get(skill.clone()).unwrap_or(false) {
+            return false;
+        }
+        let verifications: Vec<u64> = env.storage().instance()
+            .get(&DataKey::SkillVerificationsByAgent(agent.owner.clone()))
+            .unwrap_or(Vec::new(env));
+        for ver_id in verifications.iter() {
+            if let Some(ver) = env.storage().instance()
+                .get::<_, SkillVerification>(&DataKey::SkillVerification(ver_id))
+            {
+                if &ver.skill == skill && !Self::is_verifier_demoted(env, &ver.verified_by) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// #250: Resolve a skill name to its canonical form using the taxonomy.
+    fn resolve_canonical_skill(env: &Env, skill: &String) -> Option<String> {
+        let taxonomy: Map<String, Vec<String>> = env.storage().instance()
+            .get(&DataKey::SkillTaxonomy)
+            .unwrap_or(Map::new(env));
+        for (canonical, aliases) in taxonomy.iter() {
+            if &canonical == skill || aliases.contains(skill) {
+                return Some(canonical);
+            }
+        }
+        None
+    }
+
+    /// #250: Validate that every skill is canonical when the feature flag is on.
+    fn validate_skills(env: &Env, config: &Config, skills: &Vec<String>) -> Result<(), Error> {
+        if !config.require_canonical_skills {
+            return Ok(());
+        }
+        for skill in skills.iter() {
+            if Self::resolve_canonical_skill(env, &skill).is_none() {
+                return Err(Error::InvalidSkill);
+            }
+        }
+        Ok(())
+    }
+
+    /// #252: Record cumulative volume and fees for a token, overflow-safe.
+    fn record_token_volume(env: &Env, token: &Address, volume: i128, fees: i128) {
+        if let Ok(mut stats) = Self::get_platform_stats(env) {
+            let prev_vol = stats.volume_by_token.get(token.clone()).unwrap_or(0);
+            let prev_fees = stats.fees_by_token.get(token.clone()).unwrap_or(0);
+            let new_vol = prev_vol.checked_add(volume).unwrap_or(i128::MAX);
+            let new_fees = prev_fees.checked_add(fees).unwrap_or(i128::MAX);
+            stats.volume_by_token.set(token.clone(), new_vol);
+            stats.fees_by_token.set(token.clone(), new_fees);
+            env.storage().instance().set(&DataKey::PlatformStats, &stats);
+        }
     }
 
     fn ensure_not_denylisted(env: &Env, address: &Address) -> Result<(), Error> {
@@ -3417,6 +3674,7 @@ impl AiAgentMarketplace {
                 rating_count: 0,
                 jobs_posted: 0,
                 disputes: 0,
+                lifetime_spend: 0,
             })
     }
 

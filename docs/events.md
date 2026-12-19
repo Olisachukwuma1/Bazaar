@@ -57,6 +57,27 @@ To filter by a specific job id, match the second topic segment against the job i
 |-------|----------------------------------|--------------|
 | `skill_ver_add` | `(skill_ver_add, skill_id, verifier_address)` | skill id and the newly authorized verifier address |
 | `skill_ver_rem` | `(skill_ver_rem, skill_id, verifier_address)` | skill id and the removed verifier address |
+| `ver_demoted` | `(ver_demoted, verifier_address)` | verifier address and the revocation count that triggered the demotion |
+
+#### `ver_demoted` semantics
+
+- **Admin only.** Only the contract admin may demote a verifier. A non-admin caller is rejected with an authorization error and no event is emitted.
+- **Revocation tracking.** Each revocation attributed to a verifier increments that verifier's revocation counter (exposed via a getter). When the admin demotes a verifier, the verifier's standing is revoked and a single `ver_demoted` event is emitted with topics `(ver_demoted, verifier_address)`.
+- **Effect on bid gating.** Attestations issued by a demoted verifier no longer count toward skill verification for bid gating; bids that relied solely on such attestations are no longer eligible.
+- **Success.** On success, the verifier is marked demoted and a single `ver_demoted` event is emitted with topics `(ver_demoted, verifier_address)`.
+
+### Skill Taxonomy Events
+
+| Event | Topics `(symbol, id[, address])` | Data payload |
+|-------|----------------------------------|--------------|
+| `tax_add` | `(tax_add, skill_id)` | canonical skill id and its optional aliases |
+| `tax_rem` | `(tax_rem, skill_id)` | canonical skill id that was removed |
+
+#### `tax_add` / `tax_rem` semantics
+
+- **Admin only.** Only the contract admin may add or remove canonical skills. A non-admin caller is rejected with an authorization error and no event is emitted.
+- **Canonical skills.** When the taxonomy feature flag is enabled in `Config`, agents and jobs may only reference canonical skills (or their registered aliases). The current taxonomy is exposed via a getter.
+- **Success.** Adding a canonical skill emits a single `tax_add` event with topics `(tax_add, skill_id)`; removing one emits a single `tax_rem` event with topics `(tax_rem, skill_id)`.
 
 #### `add_skill_verifier` semantics
 
