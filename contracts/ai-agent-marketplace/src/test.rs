@@ -5133,6 +5133,486 @@ fn test_short_transfer_token_is_detected() {
     assert!(marketplace.get_escrow_by_job(&job_id).is_none());
 }
 
+// ==================== #249: verifier accountability ====================
+
+/// Helper: sets up a marketplace with a single skill verifier and the
+/// verification flag enabled, returning the marketplace, the verifier and a
+/// registered agent id.
+fn setup_verifier_marketplace<'a>(
+    e: &Env,
+) -> (AiAgentMarketplaceClient<'a>, Address, Address, u64) {
+    let admin = Address::generate(e);
+    let verifier = Address::generate(e);
+    let owner = Address::generate(e);
+    let usdc = create_token_contract(e);
+
+    let marketplace = create_marketplace_with_verification_flag(
+        e, &admin, &usdc.address(), &verifier, true,
+    );
+
+    let agent_id = marketplace.register_agent(
+        &owner,
+        &String::from_str(e, "Agent"),
+        &String::from_str(e, "Desc"),
+        &Vec::from_array(e, [String::from_str(e, "python")]),
+        &50_000_000,
+        &String::from_str(e, "ipfs://QmTest"),
+    );
+
+    (marketplace, verifier, owner, agent_id)
+}
+
+/// A verifier's revocation counter starts at zero and increments each time
+/// one of their attestations is revoked.
+#[test]
+fn test_verifier_revocation_counter_tracks_revocations() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let (marketplace, verifier, _owner, agent_id) = setup_verifier_marketplace(&e);
+
+    assert_eq!(marketplace.get_verifier_revocations(&verifier), 0);
+
+    let expiry = e.ledger().timestamp() + 86_400 * 365;
+    marketplace.verify_skill(
+        &verifier,
+        &agent_id,
+        &String::from_str(&e, "python"),
+        &String::from_str(&e, "ipfs://QmProof"),
+        &expiry,
+    );
+
+    let admin = marketplace.get_config().admin;
+    marketplace.revoke_verification(&admin, &1u64);
+
+    assert_eq!(marketplace.get_verifier_revocations(&verifier), 1);
+}
+
+/// Only the admin may demote a verifier.
+#[test]
+fn test_demote_verifier_requires_admin() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let (marketplace, verifier, _owner, _agent_id) = setup_verifier_marketplace(&e);
+    let attacker = Address::generate(&e);
+
+    let result = marketplace.try_demote_verifier(&attacker, &verifier);
+    assert!(result.is_err());
+}
+
+/// Demoting a verifier marks them as demoted and emits an event.
+#[test]
+fn test_demote_verifier_marks_demoted_and_emits_event() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let (marketplace, verifier, _owner, _agent_id) = setup_verifier_marketplace(&e);
+    let admin = marketplace.get_config().admin;
+
+    assert!(!marketplace.is_verifier_demoted(&verifier));
+
+    marketplace.demote_verifier(&admin, &verifier);
+
+    assert!(marketplace.is_verifier_demoted(&verifier));
+
+    let events = e.events().all();
+    assert!(!events.is_empty());
+}
+
+/// Attestations issued by a demoted verifier no longer satisfy bid gating.
+#[test]
+fn test_demoted_verifier_attestations_do_not_count_for_bid_gating() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let verifier = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let agent_owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+
+    let marketplace = create_marketplace_with_verification_flag(
+        &e, &admin, &usdc.address(), &verifier, true,
+    );
+
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&client_addr, &200_000_000);
+
+    let agent_id = marketplace.register_agent(
+        &agent_owner,
+        &String::from_str(&e, "Agent"),
+        &String::from_str(&e, "Desc"),
+        &Vec::from_array(&e, [String::from_str(&e, "python")]),
+        &50_000_000,
+        &String::from_str(&e, "ipfs://QmTest"),
+    );
+
+    let expiry = e.ledger().timestamp() + 86_400 * 365;
+    marketplace.verify_skill(
+        &verifier,
+        &agent_id,
+        &String::from_str(&e, "python"),
+        &String::from_str(&e, "ipfs://QmProof"),
+        &expiry,
+    );
+
+    let job_id = marketplace.post_job(
+        &client_addr,
+        &String::from_str(&e, "Job"),
+        &String::from_str(&e, "Desc"),
+        &Vec::from_array(&e, [String::from_str(&e, "python")]),
+        &100_000_000,
+        &14,
+    );
+
+    // Before demotion the verified agent can bid.
+    let bid_id = marketplace.place_bid(
+        &agent_owner,
+        &job_id,
+        &80_000_000,
+        &7,
+        &String::from_str(&e, "Proposal"),
+    );
+    assert!(bid_id > 0);
+
+    // After demotion the attestation no longer counts.
+    marketplace.demote_verifier(&admin, &verifier);
+
+    let job_id2 = marketplace.post_job(
+        &client_addr,
+        &String::from_str(&e, "Job2"),
+        &String::from_str(&e, "Desc"),
+        &Vec::from_array(&e, [String::from_str(&e, "python")]),
+        &100_000_000,
+        &14,
+    );
+
+    let result = marketplace.try_place_bid(
+        &agent_owner,
+        &job_id2,
+        &80_000_000,
+        &7,
+        &String::from_str(&e, "Proposal"),
+    );
+    assert!(result.is_err());
+}
+
+// ==================== #250: admin-managed skill taxonomy ====================
+
+/// Admin can add a canonical skill with aliases and read it back.
+#[test]
+fn test_taxonomy_add_and_get_canonical_skill() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    marketplace.add_canonical_skill(
+        &admin,
+        &String::from_str(&e, "rust"),
+        &Vec::from_array(&e, [String::from_str(&e, "rustlang")]),
+    );
+
+    let taxonomy = marketplace.get_skill_taxonomy();
+    assert_eq!(taxonomy.len(), 1);
+    assert_eq!(taxonomy.get(0).unwrap().canonical, String::from_str(&e, "rust"));
+}
+
+/// Aliases resolve to their canonical skill.
+#[test]
+fn test_taxonomy_alias_resolves_to_canonical() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    marketplace.add_canonical_skill(
+        &admin,
+        &String::from_str(&e, "rust"),
+        &Vec::from_array(&e, [String::from_str(&e, "rustlang")]),
+    );
+
+    let resolved = marketplace.resolve_skill(&String::from_str(&e, "rustlang"));
+    assert_eq!(resolved, Some(String::from_str(&e, "rust")));
+}
+
+/// Admin can remove a canonical skill.
+#[test]
+fn test_taxonomy_remove_canonical_skill() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    marketplace.add_canonical_skill(
+        &admin,
+        &String::from_str(&e, "rust"),
+        &Vec::new(&e),
+    );
+    assert_eq!(marketplace.get_skill_taxonomy().len(), 1);
+
+    marketplace.remove_canonical_skill(&admin, &String::from_str(&e, "rust"));
+    assert_eq!(marketplace.get_skill_taxonomy().len(), 0);
+}
+
+/// With the taxonomy feature flag enabled, agents may only register with
+/// canonical skills.
+#[test]
+fn test_taxonomy_flag_enforced_on_agent_registration() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    marketplace.add_canonical_skill(
+        &admin,
+        &String::from_str(&e, "rust"),
+        &Vec::from_array(&e, [String::from_str(&e, "rustlang")]),
+    );
+    marketplace.update_config(
+        &admin,
+        &Option::None,
+        &Option::None,
+        &Option::None,
+        &Option::None,
+        &Option::None,
+        &Option::None,
+        &Option::None,
+        &Option::None,
+        &Option::None,
+        &Option::None,
+        &Option::None,
+        &Option::None,
+        &Option::Some(true),
+    );
+
+    // Non-canonical skill is rejected.
+    let result = marketplace.try_register_agent(
+        &owner,
+        &String::from_str(&e, "Agent"),
+        &String::from_str(&e, "Desc"),
+        &Vec::from_array(&e, [String::from_str(&e, "cobol")]),
+        &10_000_000,
+        &String::from_str(&e, "ipfs://test"),
+    );
+    assert!(result.is_err());
+
+    // Canonical skill is accepted.
+    let agent_id = marketplace.register_agent(
+        &owner,
+        &String::from_str(&e, "Agent"),
+        &String::from_str(&e, "Desc"),
+        &Vec::from_array(&e, [String::from_str(&e, "rust")]),
+        &10_000_000,
+        &String::from_str(&e, "ipfs://test"),
+    );
+    assert!(agent_id > 0);
+}
+
+/// With the taxonomy feature flag enabled, jobs may only be posted with
+/// canonical skills.
+#[test]
+fn test_taxonomy_flag_enforced_on_job_posting() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&client_addr, &200_000_000);
+
+    marketplace.add_canonical_skill(
+        &admin,
+        &String::from_str(&e, "rust"),
+        &Vec::new(&e),
+    );
+    marketplace.update_config(
+        &admin,
+        &Option::None,
+        &Option::None,
+        &Option::None,
+        &Option::None,
+        &Option::None,
+        &Option::None,
+        &Option::None,
+        &Option::None,
+        &Option::None,
+        &Option::None,
+        &Option::None,
+        &Option::None,
+        &Option::Some(true),
+    );
+
+    let result = marketplace.try_post_job(
+        &client_addr,
+        &String::from_str(&e, "Job"),
+        &String::from_str(&e, "Desc"),
+        &Vec::from_array(&e, [String::from_str(&e, "cobol")]),
+        &10_000_000,
+        &14,
+    );
+    assert!(result.is_err());
+
+    let job_id = marketplace.post_job(
+        &client_addr,
+        &String::from_str(&e, "Job"),
+        &String::from_str(&e, "Desc"),
+        &Vec::from_array(&e, [String::from_str(&e, "rust")]),
+        &10_000_000,
+        &14,
+    );
+    assert!(job_id > 0);
+}
+
+// ==================== #251: lifetime earnings / spend counters ====================
+
+/// Helper: completes a job end-to-end and returns the released amount.
+fn complete_job_for_counters<'a>(
+    e: &Env,
+    marketplace: &AiAgentMarketplaceClient<'a>,
+    client_addr: &Address,
+    agent_owner: &Address,
+    amount: i128,
+) -> u64 {
+    let job_id = marketplace.post_job(
+        client_addr,
+        &String::from_str(e, "Job"),
+        &String::from_str(e, "Desc"),
+        &Vec::new(e),
+        &amount,
+        &14,
+    );
+    let bid_id = marketplace.place_bid(
+        agent_owner,
+        &job_id,
+        &amount,
+        &7,
+        &String::from_str(e, "Proposal"),
+    );
+    marketplace.accept_bid(client_addr, &job_id, &bid_id);
+    let hash = BytesN::from_array(e, &[1u8; 32]);
+    marketplace.submit_deliverable(agent_owner, &job_id, &hash);
+    marketplace.approve_deliverable(client_addr, &job_id);
+    job_id
+}
+
+/// Lifetime earnings and spend counters are updated on release with
+/// fee-exclusive amounts.
+#[test]
+fn test_lifetime_earnings_and_spend_updated_on_release() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let agent_owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&client_addr, &500_000_000);
+
+    let agent_id = marketplace.register_agent(
+        &agent_owner,
+        &String::from_str(&e, "Agent"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &10_000_000,
+        &String::from_str(&e, "ipfs://test"),
+    );
+
+    assert_eq!(marketplace.get_agent_lifetime_earnings(&agent_id), 0);
+    assert_eq!(marketplace.get_client_lifetime_spend(&client_addr), 0);
+
+    complete_job_for_counters(&e, &marketplace, &client_addr, &agent_owner, 100_000_000);
+
+    // 1% platform fee => 99_000_000 net to the agent.
+    assert_eq!(marketplace.get_agent_lifetime_earnings(&agent_id), 99_000_000);
+    assert_eq!(marketplace.get_client_lifetime_spend(&client_addr), 100_000_000);
+}
+
+/// Dispute splits update lifetime counters proportionally.
+#[test]
+fn test_lifetime_counters_updated_on_dispute_split() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let (marketplace, _usdc, client_addr, agent_owner, _job_id, dispute_id) =
+        setup_disputed_job_for_resolution(&e);
+
+    let admin = marketplace.get_config().admin;
+    marketplace.resolve_dispute(&admin, &dispute_id, &DisputeResolution::Split(50));
+
+    // 50% of 80_000_000 escrow goes to the agent (fee-exclusive).
+    let agent = marketplace.get_agent(&1u64);
+    assert_eq!(marketplace.get_agent_lifetime_earnings(&agent.id), 40_000_000);
+    assert_eq!(marketplace.get_client_lifetime_spend(&client_addr), 100_000_000);
+    let _ = agent_owner;
+}
+
+// ==================== #252: per-token platform volume counters ====================
+
+/// Platform volume and fees are accumulated per token on release.
+#[test]
+fn test_platform_token_volume_updated_on_release() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let agent_owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&client_addr, &500_000_000);
+
+    marketplace.register_agent(
+        &agent_owner,
+        &String::from_str(&e, "Agent"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &10_000_000,
+        &String::from_str(&e, "ipfs://test"),
+    );
+
+    complete_job_for_counters(&e, &marketplace, &client_addr, &agent_owner, 100_000_000);
+
+    let stats = marketplace.get_platform_stats();
+    assert_eq!(stats.total_volume, 100_000_000);
+    assert_eq!(stats.total_fees, 1_000_000);
+}
+
+/// Platform volume counters are updated on refund (dispute resolved for the
+/// client).
+#[test]
+fn test_platform_token_volume_updated_on_refund() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let (marketplace, _usdc, _client, _agent, _job_id, dispute_id) =
+        setup_disputed_job_for_resolution(&e);
+
+    let admin = marketplace.get_config().admin;
+    marketplace.resolve_dispute(&admin, &dispute_id, &DisputeResolution::Client);
+
+    let stats = marketplace.get_platform_stats();
+    assert_eq!(stats.total_volume, 100_000_000);
+}
+
 For `resolve_dispute` while paused - need to set up dispute, then pause, then resolve.
 
 For `reclaim_expired_escrow` while paused - need to set up escrow, advance time, pause, then reclaim.

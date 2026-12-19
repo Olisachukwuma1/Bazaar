@@ -88,4 +88,49 @@ release assets and release notes.
 | #163 | Treasury address |
 | #164 | Admin multisig |
 | #176 | Security disclosure policy |
+| #250 | Admin-managed on-chain skill taxonomy |
 | #270 | Reproducible WASM build & published release hash (see above) |
+
+## Skill taxonomy migration (#250)
+
+The contract supports an admin-managed canonical skill taxonomy so that agents and
+jobs can only reference curated skills (with optional aliases) instead of free-form
+strings. Enforcement is gated behind a feature flag in `Config`, which allows a
+staged rollout without breaking existing data.
+
+**1. Seed the taxonomy (flag off)**
+
+With the canonical-skills flag disabled, admins populate the taxonomy using the
+admin add/remove entrypoints:
+
+- Add each canonical skill (e.g. `rust`, `solidity`, `data-analysis`).
+- Optionally attach aliases to a canonical skill (e.g. `rustlang` → `rust`,
+  `sol` → `solidity`).
+- The current taxonomy can be inspected at any time via the taxonomy getter.
+
+Seeding is additive and does not affect existing agents or jobs while the flag is
+off, so it can be done well ahead of enforcement.
+
+**2. Migrate existing agents and jobs**
+
+Before enabling enforcement, reconcile existing free-form skills against the
+seeded taxonomy:
+
+1. Export the distinct skill strings currently stored on agents and jobs.
+2. Map each string to a canonical skill, either directly or through an alias.
+3. For strings with no reasonable canonical match, add a new canonical skill (and
+   aliases as needed) rather than forcing a lossy mapping.
+4. Update affected agents/jobs to reference the canonical skill names.
+
+**3. Enable enforcement**
+
+Flip the canonical-skills feature flag in `Config` (admin-only). Once enabled:
+
+- New and updated agents/jobs must reference canonical skills only; unknown or
+  alias-only values are rejected.
+- Aliases resolve to their canonical skill for filtering and matching.
+
+**4. Rollback**
+
+If unexpected rejections occur, admins can disable the flag to restore free-form
+skill acceptance while the taxonomy is corrected, then re-enable it.
