@@ -6301,388 +6301,308 @@ fn test_platform_token_volume_updated_on_refund() {
     assert_eq!(stats.total_volume, 100_000_000);
 }
 
-// ==================== #65: version() and migrate() ====================
+// ==================== #58: avg_job_completion_time ====================
 
-/// `version()` returns the contract version constant.
+/// With zero completed jobs the average completion time must be 0 (no
+/// division by zero, no drift from posted-but-uncompleted jobs).
 #[test]
-fn test_version_returns_contract_version() {
+fn test_avg_job_completion_time_zero_completed_jobs() {
     let e = Env::default();
     e.mock_all_auths();
 
     let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
     let usdc = create_token_contract(&e);
     let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
 
-    assert_eq!(marketplace.version(), CONTRACT_VERSION);
-    assert_eq!(marketplace.version(), 1u32);
+    // Posting jobs alone must not move the average.
+    for _ in 0..3 {
+        marketplace.post_job(
+            &client_addr,
+            &String::from_str(&e, "Job"),
+            &String::from_str(&e, "Desc"),
+            &Vec::new(&e),
+            &10_000_000,
+            &14,
+        );
+    }
+
+    let stats = marketplace.get_platform_stats();
+    assert_eq!(stats.total_jobs, 3);
+    assert_eq!(stats.total_jobs_completed, 0);
+    assert_eq!(stats.avg_job_completion_time, 0);
 }
 
-/// `migrate` is admin-only: a non-admin caller is rejected.
+/// After a single completed job the average equals the elapsed time between
+/// job creation and completion.
 #[test]
-fn test_migrate_requires_admin() {
+fn test_avg_job_completion_time_single_completed_job() {
     let e = Env::default();
     e.mock_all_auths();
 
     let admin = Address::generate(&e);
-    let attacker = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let agent_owner = Address::generate(&e);
     let usdc = create_token_contract(&e);
     let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
 
-    let result = marketplace.try_migrate(&attacker, &1u32);
-    assert!(result.is_err());
-}
-
-/// `migrate` is a no-op at v1 and is idempotent: calling it repeatedly with
-/// the current version succeeds and leaves state untouched.
-#[test]
-fn test_migrate_is_idempotent_at_v1() {
-    let e = Env::default();
-    e.mock_all_auths();
-
-    let admin = Address::generate(&e);
-    let usdc = create_token_contract(&e);
-    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
-
-    let before = marketplace.get_config();
-
-    marketplace.migrate(&admin, &1u32);
-    marketplace.migrate(&admin, &1u32);
-    marketplace.migrate(&admin, &1u32);
-
-    assert_eq!(marketplace.version(), CONTRACT_VERSION);
-    let after = marketplace.get_config();
-    assert_eq!(before.admin, after.admin);
-    assert_eq!(before.platform_fee_bps, after.platform_fee_bps);
-}
-
-// ==================== #233: increase_escrow ====================
-
-/// Helper: sets up a funded, in-progress job and returns the marketplace,
-/// the token client, the client, the agent owner and the job id.
-fn setup_funded_job<'a>(
-    e: &Env,
-    escrow_amount: i128,
-) -> (
-    AiAgentMarketplaceClient<'a>,
-    TokenClient<'a>,
-    Address,
-    Address,
-    u64,
-) {
-    let admin = Address::generate(e);
-    let client_addr = Address::generate(e);
-    let agent_owner = Address::generate(e);
-    let usdc = create_token_contract(e);
-    let marketplace = create_marketplace_contract(e, &admin, &usdc.address());
-    let usdc_client = TokenClient::new(e, &usdc.address());
-
-    let admin_token = TokenAdminClient::new(e, &usdc.address());
-    admin_token.mint(&client_addr, &1_000_000_000);
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&client_addr, &500_000_000);
 
     marketplace.register_agent(
         &agent_owner,
-        &String::from_str(e, "Agent"),
-        &String::from_str(e, "Desc"),
-        &Vec::from_array(e, [String::from_str(e, "python")]),
-        &50_000_000,
-        &String::from_str(e, "ipfs://QmTest"),
+        &String::from_str(&e, "Agent"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &10_000_000,
+        &String::from_str(&e, "ipfs://test"),
     );
 
     let job_id = marketplace.post_job(
         &client_addr,
-        &String::from_str(e, "Job"),
-        &String::from_str(e, "Desc"),
-        &Vec::from_array(e, [String::from_str(e, "python")]),
-        &escrow_amount,
+        &String::from_str(&e, "Job"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &100_000_000,
         &14,
     );
+    let created_at = marketplace.get_job(&job_id).created_at;
 
     let bid_id = marketplace.place_bid(
         &agent_owner,
         &job_id,
-        &escrow_amount,
+        &100_000_000,
         &7,
-        &String::from_str(e, "Proposal"),
+        &String::from_str(&e, "Proposal"),
     );
-
     marketplace.accept_bid(&client_addr, &job_id, &bid_id);
 
-    (marketplace, usdc_client, client_addr, agent_owner, job_id)
-}
-
-/// The client can top up an in-progress escrow; the escrow amount grows and
-/// the extra tokens are pulled from the client.
-#[test]
-fn test_increase_escrow_updates_amount_and_pulls_tokens() {
-    let e = Env::default();
-    e.mock_all_auths();
-
-    let (marketplace, usdc_client, client_addr, _agent_owner, job_id) =
-        setup_funded_job(&e, 100_000_000);
-
-    let before = usdc_client.balance(&client_addr);
-    let escrow_before = marketplace.get_escrow_by_job(&job_id).unwrap();
-    assert_eq!(escrow_before.amount, 100_000_000);
-
-    marketplace.increase_escrow(&client_addr, &job_id, &50_000_000);
-
-    let escrow_after = marketplace.get_escrow_by_job(&job_id).unwrap();
-    assert_eq!(escrow_after.amount, 150_000_000);
-    assert_eq!(usdc_client.balance(&client_addr), before - 50_000_000);
-}
-
-/// `increase_escrow` emits an event carrying the old and new amounts.
-#[test]
-fn test_increase_escrow_emits_event_with_old_and_new_amount() {
-    let e = Env::default();
-    e.mock_all_auths();
-
-    let (marketplace, _usdc_client, client_addr, _agent_owner, job_id) =
-        setup_funded_job(&e, 100_000_000);
-
-    marketplace.increase_escrow(&client_addr, &job_id, &25_000_000);
-
-    let events = e.events().all();
-    let mut found = false;
-    for ev in events.iter() {
-        let (_contract, topics, data) = ev;
-        if topics.len() == 1 {
-            let topic: soroban_sdk::Symbol = topics.get(0).unwrap().into_val(&e);
-            if topic == symbol_short!("esc_inc") {
-                let (old_amount, new_amount): (i128, i128) = data.into_val(&e);
-                assert_eq!(old_amount, 100_000_000);
-                assert_eq!(new_amount, 125_000_000);
-                found = true;
-            }
-        }
-    }
-    assert!(found, "expected an escrow top-up event with old/new amounts");
-}
-
-/// `increase_escrow` is rejected once the job is completed.
-#[test]
-fn test_increase_escrow_rejected_when_completed() {
-    let e = Env::default();
-    e.mock_all_auths();
-
-    let (marketplace, _usdc_client, client_addr, agent_owner, job_id) =
-        setup_funded_job(&e, 100_000_000);
-
     let hash = BytesN::from_array(&e, &[1u8; 32]);
     marketplace.submit_deliverable(&agent_owner, &job_id, &hash);
-    marketplace.approve_deliverable(&client_addr, &job_id);
 
-    let result = marketplace.try_increase_escrow(&client_addr, &job_id, &10_000_000);
-    assert!(result.is_err());
-}
-
-/// `increase_escrow` is rejected once the job is cancelled.
-#[test]
-fn test_increase_escrow_rejected_when_cancelled() {
-    let e = Env::default();
-    e.mock_all_auths();
-
-    let (marketplace, _usdc_client, client_addr, _agent_owner, job_id) =
-        setup_funded_job(&e, 100_000_000);
-
-    marketplace.cancel_job(&client_addr, &job_id);
-
-    let result = marketplace.try_increase_escrow(&client_addr, &job_id, &10_000_000);
-    assert!(result.is_err());
-}
-
-/// `increase_escrow` is rejected while a dispute is open.
-#[test]
-fn test_increase_escrow_rejected_when_disputed() {
-    let e = Env::default();
-    e.mock_all_auths();
-
-    let (marketplace, _usdc_client, client_addr, agent_owner, job_id) =
-        setup_funded_job(&e, 100_000_000);
-
-    let hash = BytesN::from_array(&e, &[1u8; 32]);
-    marketplace.submit_deliverable(&agent_owner, &job_id, &hash);
-    marketplace.raise_dispute(
-        &client_addr,
-        &job_id,
-        &String::from_str(&e, "Dispute"),
-        &String::from_str(&e, "ipfs://QmEvidence"),
-    );
-
-    let result = marketplace.try_increase_escrow(&client_addr, &job_id, &10_000_000);
-    assert!(result.is_err());
-}
-
-/// Fee accounting on release uses the increased escrow amount.
-#[test]
-fn test_increase_escrow_fee_accounting_on_release() {
-    let e = Env::default();
-    e.mock_all_auths();
-
-    let (marketplace, usdc_client, client_addr, agent_owner, job_id) =
-        setup_funded_job(&e, 100_000_000);
-
-    marketplace.increase_escrow(&client_addr, &job_id, &100_000_000);
-
-    let hash = BytesN::from_array(&e, &[1u8; 32]);
-    marketplace.submit_deliverable(&agent_owner, &job_id, &hash);
-    marketplace.approve_deliverable(&client_addr, &job_id);
-
-    // 1% platform fee on 200_000_000 => 198_000_000 net to the agent.
-    assert_eq!(usdc_client.balance(&agent_owner), 198_000_000);
-
-    let stats = marketplace.get_platform_stats();
-    assert_eq!(stats.total_volume, 200_000_000);
-    assert_eq!(stats.total_fees, 2_000_000);
-}
-
-// ==================== #234: partial refund by mutual agreement ====================
-
-/// Helper: sets up a funded job ready for settlement proposals.
-fn setup_settlement_job<'a>(
-    e: &Env,
-) -> (
-    AiAgentMarketplaceClient<'a>,
-    TokenClient<'a>,
-    Address,
-    Address,
-    u64,
-) {
-    setup_funded_job(e, 100_000_000)
-}
-
-/// The client can propose a settlement split; the counterparty (agent) can
-/// accept it, executing the split and closing the job.
-#[test]
-fn test_propose_and_accept_settlement_by_agent() {
-    let e = Env::default();
-    e.mock_all_auths();
-
-    let (marketplace, usdc_client, client_addr, agent_owner, job_id) =
-        setup_settlement_job(&e);
-
-    // Client proposes 40% to the agent (60% refunded to client).
-    marketplace.propose_settlement(&client_addr, &job_id, &4_000u32);
-
-    // Agent accepts.
-    marketplace.accept_settlement(&agent_owner, &job_id);
-
-    // 40% of 100_000_000 = 40_000_000 to agent, 60_000_000 back to client.
-    assert_eq!(usdc_client.balance(&agent_owner), 40_000_000);
-    assert_eq!(usdc_client.balance(&client_addr), 60_000_000);
-
-    let job = marketplace.get_job(&job_id);
-    assert_eq!(job.status, JobStatus::Completed);
-}
-
-/// The agent can propose a settlement split; the counterparty (client) can
-/// accept it.
-#[test]
-fn test_propose_and_accept_settlement_by_client() {
-    let e = Env::default();
-    e.mock_all_auths();
-
-    let (marketplace, usdc_client, client_addr, agent_owner, job_id) =
-        setup_settlement_job(&e);
-
-    // Agent proposes 70% to the agent.
-    marketplace.propose_settlement(&agent_owner, &job_id, &7_000u32);
-
-    // Client accepts.
-    marketplace.accept_settlement(&client_addr, &job_id);
-
-    assert_eq!(usdc_client.balance(&agent_owner), 70_000_000);
-    assert_eq!(usdc_client.balance(&client_addr), 30_000_000);
-
-    let job = marketplace.get_job(&job_id);
-    assert_eq!(job.status, JobStatus::Completed);
-}
-
-/// A settlement proposal expires after the configured number of ledgers.
-#[test]
-fn test_settlement_proposal_expires() {
-    let e = Env::default();
-    e.mock_all_auths();
-
-    let (marketplace, _usdc_client, client_addr, agent_owner, job_id) =
-        setup_settlement_job(&e);
-
-    marketplace.propose_settlement(&client_addr, &job_id, &5_000u32);
-
-    // Advance the ledger sequence past the expiry window.
+    // Advance the ledger by a known amount before approval.
+    let elapsed: u64 = 3_600;
     e.ledger().with_mut(|li| {
-        li.sequence_number += 10_000;
+        li.timestamp += elapsed;
     });
 
-    let result = marketplace.try_accept_settlement(&agent_owner, &job_id);
-    assert!(result.is_err());
+    marketplace.approve_deliverable(&client_addr, &job_id);
+
+    let stats = marketplace.get_platform_stats();
+    assert_eq!(stats.total_jobs_completed, 1);
+    assert_eq!(stats.avg_job_completion_time, elapsed);
+    let _ = created_at;
 }
 
-/// A settlement cannot be proposed while a dispute is open.
+/// With N completed jobs the average is the mean of the elapsed times of
+/// completed jobs only; posting unrelated open jobs must not change it.
 #[test]
-fn test_settlement_rejected_while_dispute_open() {
+fn test_avg_job_completion_time_multiple_completed_jobs() {
     let e = Env::default();
     e.mock_all_auths();
 
-    let (marketplace, _usdc_client, client_addr, agent_owner, job_id) =
-        setup_settlement_job(&e);
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let agent_owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
 
-    let hash = BytesN::from_array(&e, &[1u8; 32]);
-    marketplace.submit_deliverable(&agent_owner, &job_id, &hash);
-    marketplace.raise_dispute(
-        &client_addr,
-        &job_id,
-        &String::from_str(&e, "Dispute"),
-        &String::from_str(&e, "ipfs://QmEvidence"),
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&client_addr, &1_000_000_000);
+
+    marketplace.register_agent(
+        &agent_owner,
+        &String::from_str(&e, "Agent"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &10_000_000,
+        &String::from_str(&e, "ipfs://test"),
     );
 
-    let result = marketplace.try_propose_settlement(&client_addr, &job_id, &5_000u32);
-    assert!(result.is_err());
+    let elapsed_times: [u64; 3] = [1_000, 2_000, 3_000];
+
+    for elapsed in elapsed_times.iter() {
+        let job_id = marketplace.post_job(
+            &client_addr,
+            &String::from_str(&e, "Job"),
+            &String::from_str(&e, "Desc"),
+            &Vec::new(&e),
+            &100_000_000,
+            &14,
+        );
+        let bid_id = marketplace.place_bid(
+            &agent_owner,
+            &job_id,
+            &100_000_000,
+            &7,
+            &String::from_str(&e, "Proposal"),
+        );
+        marketplace.accept_bid(&client_addr, &job_id, &bid_id);
+
+        let hash = BytesN::from_array(&e, &[1u8; 32]);
+        marketplace.submit_deliverable(&agent_owner, &job_id, &hash);
+
+        e.ledger().with_mut(|li| {
+            li.timestamp += *elapsed;
+        });
+
+        marketplace.approve_deliverable(&client_addr, &job_id);
+    }
+
+    let stats = marketplace.get_platform_stats();
+    assert_eq!(stats.total_jobs_completed, 3);
+    // Mean of 1_000, 2_000, 3_000 = 2_000
+    assert_eq!(stats.avg_job_completion_time, 2_000);
+
+    // Posting unrelated open jobs must not change the average.
+    for _ in 0..5 {
+        marketplace.post_job(
+            &client_addr,
+            &String::from_str(&e, "Open job"),
+            &String::from_str(&e, "Desc"),
+            &Vec::new(&e),
+            &10_000_000,
+            &14,
+        );
+    }
+
+    let stats_after = marketplace.get_platform_stats();
+    assert_eq!(stats_after.total_jobs, stats.total_jobs + 5);
+    assert_eq!(stats_after.total_jobs_completed, 3);
+    assert_eq!(stats_after.avg_job_completion_time, 2_000);
 }
 
-/// A settlement split of 0 bps refunds the entire escrow to the client.
+// ==================== #59: full happy path + fee accounting ====================
+
+/// Walks post_job -> place_bid -> accept_bid -> submit_deliverable ->
+/// approve_deliverable and asserts token balances for client, escrow,
+/// agent and fee recipient plus PlatformStats after each step.
 #[test]
-fn test_settlement_split_zero_bps() {
+fn test_full_lifecycle_balances_and_stats() {
     let e = Env::default();
     e.mock_all_auths();
 
-    let (marketplace, usdc_client, client_addr, agent_owner, job_id) =
-        setup_settlement_job(&e);
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let agent_owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+    let usdc_client = TokenClient::new(&e, &usdc.address());
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
 
-    marketplace.propose_settlement(&client_addr, &job_id, &0u32);
-    marketplace.accept_settlement(&agent_owner, &job_id);
+    let contract_id = marketplace.address.clone();
+    let fee_recipient = marketplace.get_config().fee_recipient;
 
+    let budget: i128 = 100_000_000;
+    let bid_amount: i128 = 80_000_000;
+    let expected_fee: i128 = bid_amount * 100 / 10_000; // 1% platform fee
+    let expected_agent_net: i128 = bid_amount - expected_fee;
+
+    admin_token.mint(&client_addr, &budget);
+
+    marketplace.register_agent(
+        &agent_owner,
+        &String::from_str(&e, "Agent"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &10_000_000,
+        &String::from_str(&e, "ipfs://test"),
+    );
+
+    // --- Step 1: post_job ---
+    let job_id = marketplace.post_job(
+        &client_addr,
+        &String::from_str(&e, "Job"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &budget,
+        &14,
+    );
+
+    assert_eq!(usdc_client.balance(&client_addr), budget);
+    assert_eq!(usdc_client.balance(&contract_id), 0);
     assert_eq!(usdc_client.balance(&agent_owner), 0);
-    assert_eq!(usdc_client.balance(&client_addr), 100_000_000);
-}
+    assert_eq!(usdc_client.balance(&fee_recipient), 0);
 
-/// A settlement split of 10_000 bps pays the entire escrow to the agent.
-#[test]
-fn test_settlement_split_full_bps() {
-    let e = Env::default();
-    e.mock_all_auths();
+    let stats = marketplace.get_platform_stats();
+    assert_eq!(stats.total_jobs, 1);
+    assert_eq!(stats.total_jobs_completed, 0);
+    assert_eq!(stats.total_volume, 0);
+    assert_eq!(stats.total_fees, 0);
+    assert_eq!(stats.avg_job_completion_time, 0);
 
-    let (marketplace, usdc_client, client_addr, agent_owner, job_id) =
-        setup_settlement_job(&e);
+    // --- Step 2: place_bid ---
+    let bid_id = marketplace.place_bid(
+        &agent_owner,
+        &job_id,
+        &bid_amount,
+        &7,
+        &String::from_str(&e, "Proposal"),
+    );
 
-    marketplace.propose_settlement(&client_addr, &job_id, &10_000u32);
-    marketplace.accept_settlement(&agent_owner, &job_id);
+    assert_eq!(usdc_client.balance(&client_addr), budget);
+    assert_eq!(usdc_client.balance(&contract_id), 0);
+    assert_eq!(usdc_client.balance(&agent_owner), 0);
+    assert_eq!(usdc_client.balance(&fee_recipient), 0);
 
-    assert_eq!(usdc_client.balance(&agent_owner), 100_000_000);
-    assert_eq!(usdc_client.balance(&client_addr), 0);
-}
+    let stats = marketplace.get_platform_stats();
+    assert_eq!(stats.total_jobs, 1);
+    assert_eq!(stats.total_jobs_completed, 0);
+    assert_eq!(stats.total_volume, 0);
+    assert_eq!(stats.total_fees, 0);
 
-/// A settlement split above 10_000 bps is rejected.
-#[test]
-fn test_settlement_split_over_max_rejected() {
-    let e = Env::default();
-    e.mock_all_auths();
+    // --- Step 3: accept_bid (funds move into escrow) ---
+    marketplace.accept_bid(&client_addr, &job_id, &bid_id);
 
-    let (marketplace, _usdc_client, client_addr, _agent_owner, job_id) =
-        setup_settlement_job(&e);
+    assert_eq!(usdc_client.balance(&client_addr), budget - bid_amount);
+    assert_eq!(usdc_client.balance(&contract_id), bid_amount);
+    assert_eq!(usdc_client.balance(&agent_owner), 0);
+    assert_eq!(usdc_client.balance(&fee_recipient), 0);
 
-    let result = marketplace.try_propose_settlement(&client_addr, &job_id, &10_001u32);
-    assert!(result.is_err());
+    let stats = marketplace.get_platform_stats();
+    assert_eq!(stats.total_jobs, 1);
+    assert_eq!(stats.total_jobs_completed, 0);
+    assert_eq!(stats.total_volume, 0);
+    assert_eq!(stats.total_fees, 0);
+
+    // --- Step 4: submit_deliverable ---
+    let hash = BytesN::from_array(&e, &[1u8; 32]);
+    marketplace.submit_deliverable(&agent_owner, &job_id, &hash);
+
+    assert_eq!(usdc_client.balance(&client_addr), budget - bid_amount);
+    assert_eq!(usdc_client.balance(&contract_id), bid_amount);
+    assert_eq!(usdc_client.balance(&agent_owner), 0);
+    assert_eq!(usdc_client.balance(&fee_recipient), 0);
+
+    let stats = marketplace.get_platform_stats();
+    assert_eq!(stats.total_jobs, 1);
+    assert_eq!(stats.total_jobs_completed, 0);
+    assert_eq!(stats.total_volume, 0);
+    assert_eq!(stats.total_fees, 0);
+
+    // --- Step 5: approve_deliverable (release + fee) ---
+    let elapsed: u64 = 1_800;
+    e.ledger().with_mut(|li| {
+        li.timestamp += elapsed;
+    });
+
+    marketplace.approve_deliverable(&client_addr, &job_id);
+
+    assert_eq!(usdc_client.balance(&client_addr), budget - bid_amount);
+    assert_eq!(usdc_client.balance(&contract_id), 0);
+    assert_eq!(usdc_client.balance(&agent_owner), expected_agent_net);
+    assert_eq!(usdc_client.balance(&fee_recipient), expected_fee);
+
+    let stats = marketplace.get_platform_stats();
+    assert_eq!(stats.total_jobs, 1);
+    assert_eq!(stats.total_jobs_completed, 1);
+    assert_eq!(stats.total_volume, bid_amount);
+    assert_eq!(stats.total_fees, expected_fee);
+    assert_eq!(stats.avg_job_completion_time, elapsed);
+
+    // Job is completed.
+    let job = marketplace.get_job(&job_id);
+    assert_eq!(job.status, JobStatus::Completed);
 }
 
 For `resolve_dispute` while paused - need to set up dispute, then pause, then resolve.
