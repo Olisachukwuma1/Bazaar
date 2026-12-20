@@ -19,6 +19,14 @@ use soroban_sdk::{
 pub use crate::errors::*;
 pub use crate::types::*;
 
+/// #65: On-chain contract version.  Clients can compare this against the
+/// version they were built for to detect incompatible deployments.
+pub const CONTRACT_VERSION: u32 = 1;
+
+/// #234: Default number of ledgers a settlement proposal remains valid for
+/// when `Config.settlement_expiry_ledgers` is not explicitly configured.
+pub const DEFAULT_SETTLEMENT_EXPIRY_LEDGERS: u32 = 17_280;
+
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Agent {
