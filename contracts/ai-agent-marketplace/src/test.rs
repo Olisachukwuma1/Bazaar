@@ -6301,6 +6301,390 @@ fn test_platform_token_volume_updated_on_refund() {
     assert_eq!(stats.total_volume, 100_000_000);
 }
 
+// ==================== #65: version() and migrate() ====================
+
+/// `version()` returns the contract version constant.
+#[test]
+fn test_version_returns_contract_version() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    assert_eq!(marketplace.version(), CONTRACT_VERSION);
+    assert_eq!(marketplace.version(), 1u32);
+}
+
+/// `migrate` is admin-only: a non-admin caller is rejected.
+#[test]
+fn test_migrate_requires_admin() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let attacker = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let result = marketplace.try_migrate(&attacker, &1u32);
+    assert!(result.is_err());
+}
+
+/// `migrate` is a no-op at v1 and is idempotent: calling it repeatedly with
+/// the current version succeeds and leaves state untouched.
+#[test]
+fn test_migrate_is_idempotent_at_v1() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let before = marketplace.get_config();
+
+    marketplace.migrate(&admin, &1u32);
+    marketplace.migrate(&admin, &1u32);
+    marketplace.migrate(&admin, &1u32);
+
+    assert_eq!(marketplace.version(), CONTRACT_VERSION);
+    let after = marketplace.get_config();
+    assert_eq!(before.admin, after.admin);
+    assert_eq!(before.platform_fee_bps, after.platform_fee_bps);
+}
+
+// ==================== #233: increase_escrow ====================
+
+/// Helper: sets up a funded, in-progress job and returns the marketplace,
+/// the token client, the client, the agent owner and the job id.
+fn setup_funded_job<'a>(
+    e: &Env,
+    escrow_amount: i128,
+) -> (
+    AiAgentMarketplaceClient<'a>,
+    TokenClient<'a>,
+    Address,
+    Address,
+    u64,
+) {
+    let admin = Address::generate(e);
+    let client_addr = Address::generate(e);
+    let agent_owner = Address::generate(e);
+    let usdc = create_token_contract(e);
+    let marketplace = create_marketplace_contract(e, &admin, &usdc.address());
+    let usdc_client = TokenClient::new(e, &usdc.address());
+
+    let admin_token = TokenAdminClient::new(e, &usdc.address());
+    admin_token.mint(&client_addr, &1_000_000_000);
+
+    marketplace.register_agent(
+        &agent_owner,
+        &String::from_str(e, "Agent"),
+        &String::from_str(e, "Desc"),
+        &Vec::from_array(e, [String::from_str(e, "python")]),
+        &50_000_000,
+        &String::from_str(e, "ipfs://QmTest"),
+    );
+
+    let job_id = marketplace.post_job(
+        &client_addr,
+        &String::from_str(e, "Job"),
+        &String::from_str(e, "Desc"),
+        &Vec::from_array(e, [String::from_str(e, "python")]),
+        &escrow_amount,
+        &14,
+    );
+
+    let bid_id = marketplace.place_bid(
+        &agent_owner,
+        &job_id,
+        &escrow_amount,
+        &7,
+        &String::from_str(e, "Proposal"),
+    );
+
+    marketplace.accept_bid(&client_addr, &job_id, &bid_id);
+
+    (marketplace, usdc_client, client_addr, agent_owner, job_id)
+}
+
+/// The client can top up an in-progress escrow; the escrow amount grows and
+/// the extra tokens are pulled from the client.
+#[test]
+fn test_increase_escrow_updates_amount_and_pulls_tokens() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let (marketplace, usdc_client, client_addr, _agent_owner, job_id) =
+        setup_funded_job(&e, 100_000_000);
+
+    let before = usdc_client.balance(&client_addr);
+    let escrow_before = marketplace.get_escrow_by_job(&job_id).unwrap();
+    assert_eq!(escrow_before.amount, 100_000_000);
+
+    marketplace.increase_escrow(&client_addr, &job_id, &50_000_000);
+
+    let escrow_after = marketplace.get_escrow_by_job(&job_id).unwrap();
+    assert_eq!(escrow_after.amount, 150_000_000);
+    assert_eq!(usdc_client.balance(&client_addr), before - 50_000_000);
+}
+
+/// `increase_escrow` emits an event carrying the old and new amounts.
+#[test]
+fn test_increase_escrow_emits_event_with_old_and_new_amount() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let (marketplace, _usdc_client, client_addr, _agent_owner, job_id) =
+        setup_funded_job(&e, 100_000_000);
+
+    marketplace.increase_escrow(&client_addr, &job_id, &25_000_000);
+
+    let events = e.events().all();
+    let mut found = false;
+    for ev in events.iter() {
+        let (_contract, topics, data) = ev;
+        if topics.len() == 1 {
+            let topic: soroban_sdk::Symbol = topics.get(0).unwrap().into_val(&e);
+            if topic == symbol_short!("esc_inc") {
+                let (old_amount, new_amount): (i128, i128) = data.into_val(&e);
+                assert_eq!(old_amount, 100_000_000);
+                assert_eq!(new_amount, 125_000_000);
+                found = true;
+            }
+        }
+    }
+    assert!(found, "expected an escrow top-up event with old/new amounts");
+}
+
+/// `increase_escrow` is rejected once the job is completed.
+#[test]
+fn test_increase_escrow_rejected_when_completed() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let (marketplace, _usdc_client, client_addr, agent_owner, job_id) =
+        setup_funded_job(&e, 100_000_000);
+
+    let hash = BytesN::from_array(&e, &[1u8; 32]);
+    marketplace.submit_deliverable(&agent_owner, &job_id, &hash);
+    marketplace.approve_deliverable(&client_addr, &job_id);
+
+    let result = marketplace.try_increase_escrow(&client_addr, &job_id, &10_000_000);
+    assert!(result.is_err());
+}
+
+/// `increase_escrow` is rejected once the job is cancelled.
+#[test]
+fn test_increase_escrow_rejected_when_cancelled() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let (marketplace, _usdc_client, client_addr, _agent_owner, job_id) =
+        setup_funded_job(&e, 100_000_000);
+
+    marketplace.cancel_job(&client_addr, &job_id);
+
+    let result = marketplace.try_increase_escrow(&client_addr, &job_id, &10_000_000);
+    assert!(result.is_err());
+}
+
+/// `increase_escrow` is rejected while a dispute is open.
+#[test]
+fn test_increase_escrow_rejected_when_disputed() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let (marketplace, _usdc_client, client_addr, agent_owner, job_id) =
+        setup_funded_job(&e, 100_000_000);
+
+    let hash = BytesN::from_array(&e, &[1u8; 32]);
+    marketplace.submit_deliverable(&agent_owner, &job_id, &hash);
+    marketplace.raise_dispute(
+        &client_addr,
+        &job_id,
+        &String::from_str(&e, "Dispute"),
+        &String::from_str(&e, "ipfs://QmEvidence"),
+    );
+
+    let result = marketplace.try_increase_escrow(&client_addr, &job_id, &10_000_000);
+    assert!(result.is_err());
+}
+
+/// Fee accounting on release uses the increased escrow amount.
+#[test]
+fn test_increase_escrow_fee_accounting_on_release() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let (marketplace, usdc_client, client_addr, agent_owner, job_id) =
+        setup_funded_job(&e, 100_000_000);
+
+    marketplace.increase_escrow(&client_addr, &job_id, &100_000_000);
+
+    let hash = BytesN::from_array(&e, &[1u8; 32]);
+    marketplace.submit_deliverable(&agent_owner, &job_id, &hash);
+    marketplace.approve_deliverable(&client_addr, &job_id);
+
+    // 1% platform fee on 200_000_000 => 198_000_000 net to the agent.
+    assert_eq!(usdc_client.balance(&agent_owner), 198_000_000);
+
+    let stats = marketplace.get_platform_stats();
+    assert_eq!(stats.total_volume, 200_000_000);
+    assert_eq!(stats.total_fees, 2_000_000);
+}
+
+// ==================== #234: partial refund by mutual agreement ====================
+
+/// Helper: sets up a funded job ready for settlement proposals.
+fn setup_settlement_job<'a>(
+    e: &Env,
+) -> (
+    AiAgentMarketplaceClient<'a>,
+    TokenClient<'a>,
+    Address,
+    Address,
+    u64,
+) {
+    setup_funded_job(e, 100_000_000)
+}
+
+/// The client can propose a settlement split; the counterparty (agent) can
+/// accept it, executing the split and closing the job.
+#[test]
+fn test_propose_and_accept_settlement_by_agent() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let (marketplace, usdc_client, client_addr, agent_owner, job_id) =
+        setup_settlement_job(&e);
+
+    // Client proposes 40% to the agent (60% refunded to client).
+    marketplace.propose_settlement(&client_addr, &job_id, &4_000u32);
+
+    // Agent accepts.
+    marketplace.accept_settlement(&agent_owner, &job_id);
+
+    // 40% of 100_000_000 = 40_000_000 to agent, 60_000_000 back to client.
+    assert_eq!(usdc_client.balance(&agent_owner), 40_000_000);
+    assert_eq!(usdc_client.balance(&client_addr), 60_000_000);
+
+    let job = marketplace.get_job(&job_id);
+    assert_eq!(job.status, JobStatus::Completed);
+}
+
+/// The agent can propose a settlement split; the counterparty (client) can
+/// accept it.
+#[test]
+fn test_propose_and_accept_settlement_by_client() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let (marketplace, usdc_client, client_addr, agent_owner, job_id) =
+        setup_settlement_job(&e);
+
+    // Agent proposes 70% to the agent.
+    marketplace.propose_settlement(&agent_owner, &job_id, &7_000u32);
+
+    // Client accepts.
+    marketplace.accept_settlement(&client_addr, &job_id);
+
+    assert_eq!(usdc_client.balance(&agent_owner), 70_000_000);
+    assert_eq!(usdc_client.balance(&client_addr), 30_000_000);
+
+    let job = marketplace.get_job(&job_id);
+    assert_eq!(job.status, JobStatus::Completed);
+}
+
+/// A settlement proposal expires after the configured number of ledgers.
+#[test]
+fn test_settlement_proposal_expires() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let (marketplace, _usdc_client, client_addr, agent_owner, job_id) =
+        setup_settlement_job(&e);
+
+    marketplace.propose_settlement(&client_addr, &job_id, &5_000u32);
+
+    // Advance the ledger sequence past the expiry window.
+    e.ledger().with_mut(|li| {
+        li.sequence_number += 10_000;
+    });
+
+    let result = marketplace.try_accept_settlement(&agent_owner, &job_id);
+    assert!(result.is_err());
+}
+
+/// A settlement cannot be proposed while a dispute is open.
+#[test]
+fn test_settlement_rejected_while_dispute_open() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let (marketplace, _usdc_client, client_addr, agent_owner, job_id) =
+        setup_settlement_job(&e);
+
+    let hash = BytesN::from_array(&e, &[1u8; 32]);
+    marketplace.submit_deliverable(&agent_owner, &job_id, &hash);
+    marketplace.raise_dispute(
+        &client_addr,
+        &job_id,
+        &String::from_str(&e, "Dispute"),
+        &String::from_str(&e, "ipfs://QmEvidence"),
+    );
+
+    let result = marketplace.try_propose_settlement(&client_addr, &job_id, &5_000u32);
+    assert!(result.is_err());
+}
+
+/// A settlement split of 0 bps refunds the entire escrow to the client.
+#[test]
+fn test_settlement_split_zero_bps() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let (marketplace, usdc_client, client_addr, agent_owner, job_id) =
+        setup_settlement_job(&e);
+
+    marketplace.propose_settlement(&client_addr, &job_id, &0u32);
+    marketplace.accept_settlement(&agent_owner, &job_id);
+
+    assert_eq!(usdc_client.balance(&agent_owner), 0);
+    assert_eq!(usdc_client.balance(&client_addr), 100_000_000);
+}
+
+/// A settlement split of 10_000 bps pays the entire escrow to the agent.
+#[test]
+fn test_settlement_split_full_bps() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let (marketplace, usdc_client, client_addr, agent_owner, job_id) =
+        setup_settlement_job(&e);
+
+    marketplace.propose_settlement(&client_addr, &job_id, &10_000u32);
+    marketplace.accept_settlement(&agent_owner, &job_id);
+
+    assert_eq!(usdc_client.balance(&agent_owner), 100_000_000);
+    assert_eq!(usdc_client.balance(&client_addr), 0);
+}
+
+/// A settlement split above 10_000 bps is rejected.
+#[test]
+fn test_settlement_split_over_max_rejected() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let (marketplace, _usdc_client, client_addr, _agent_owner, job_id) =
+        setup_settlement_job(&e);
+
+    let result = marketplace.try_propose_settlement(&client_addr, &job_id, &10_001u32);
+    assert!(result.is_err());
+}
+
 For `resolve_dispute` while paused - need to set up dispute, then pause, then resolve.
 
 For `reclaim_expired_escrow` while paused - need to set up escrow, advance time, pause, then reclaim.

@@ -19,6 +19,14 @@ use soroban_sdk::{
 pub use crate::errors::*;
 pub use crate::types::*;
 
+/// #65: On-chain contract version.  Clients can compare this against the
+/// version they were built for to detect incompatible deployments.
+pub const CONTRACT_VERSION: u32 = 1;
+
+/// #234: Default number of ledgers a settlement proposal remains valid for
+/// when `Config.settlement_expiry_ledgers` is not explicitly configured.
+pub const DEFAULT_SETTLEMENT_EXPIRY_LEDGERS: u32 = 17_280;
+
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Agent {
@@ -283,6 +291,21 @@ pub struct Config {
     /// #250: When `true`, agents and jobs may only use skills present in the
     /// admin-managed canonical taxonomy.
     pub require_canonical_skills: bool,
+    /// #234: Number of ledgers after which a settlement proposal expires.
+    pub settlement_expiry_ledgers: u32,
+}
+
+/// #234: A mutually-agreed split of an escrow, proposed by one party and
+/// accepted by the counterparty.  `split_bps` is the percentage (in basis
+/// points, 0..=10_000) of the post-fee escrow payout that goes to the agent;
+/// the remainder is refunded to the client.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SettlementProposal {
+    pub job_id: u64,
+    pub proposer: Address,
+    pub split_bps: u32,
+    pub expires_at_ledger: u32,
 }
 
 #[contracttype]
@@ -337,6 +360,8 @@ pub enum DataKey {
     TokenVolume(Address),
     /// #252: Per-token cumulative fees.
     TokenFees(Address),
+    /// #234: Pending settlement proposal for a job.
+    Settlement(u64),
 }
 
 #[contracttype]
@@ -2564,6 +2589,285 @@ impl AiAgentMarketplace {
             .unwrap_or(Vec::new(&env))
     }
 
+    /// #65: Return the on-chain contract version.
+    pub fn version(_env: Env) -> u32 {
+        CONTRACT_VERSION
+    }
+
+    /// #65: Admin-only migration hook.  Validates that the caller is the admin
+    /// and that `from_version` is not ahead of the deployed version.  At v1
+    /// this is an idempotent no-op that performs no state mutation.
+    pub fn migrate(env: Env, admin: Address, from_version: u32) -> Result<(), Error> {
+        admin.require_auth();
+        Self::extend_instance_ttl(&env);
+
+        let config = Self::get_config(&env)?;
+        if config.admin != admin {
+            return Err(Error::Unauthorized);
+        }
+
+        if from_version > CONTRACT_VERSION {
+            return Err(Error::InvalidConfig);
+        }
+
+        // v1: no migrations to apply.  Idempotent no-op.
+        env.events().publish(
+            (symbol_short!("migrate"), admin),
+            (from_version, CONTRACT_VERSION),
+        );
+
+        Ok(())
+    }
+
+    /// #233: Client tops up an in-progress escrow with additional funds.
+    ///
+    /// Pulls `amount` tokens from the client into the contract, increases the
+    /// escrow and job amounts, and updates the locked-escrow accounting.
+    /// Rejected once the job is completed, cancelled, disputed or refunded.
+    pub fn increase_escrow(
+        env: Env,
+        client: Address,
+        job_id: u64,
+        amount: i128,
+    ) -> Result<(), Error> {
+        client.require_auth();
+        Self::ensure_not_paused(&env)?;
+        Self::extend_instance_ttl(&env);
+
+        if amount <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+
+        let mut config = Self::get_config(&env)?;
+        let mut job = Self::get_job(&env, job_id)?;
+
+        if job.client != client {
+            return Err(Error::Unauthorized);
+        }
+
+        match job.status {
+            JobStatus::Completed
+            | JobStatus::Cancelled
+            | JobStatus::Disputed
+            | JobStatus::Refunded
+            | JobStatus::Expired => return Err(Error::InvalidJobStatus),
+            _ => {}
+        }
+
+        let escrow_id: u64 = env.storage().instance()
+            .get(&DataKey::EscrowByJob(job_id))
+            .ok_or(Error::EscrowNotFound)?;
+        let mut escrow = Self::get_escrow(&env, escrow_id)?;
+
+        if escrow.status != EscrowStatus::Funded {
+            return Err(Error::EscrowNotFunded);
+        }
+
+        let old_amount = escrow.amount;
+        let new_amount = old_amount.checked_add(amount).ok_or(Error::InvalidAmount)?;
+
+        // Enforce the total locked escrow cap.
+        let new_total = config.total_locked_escrow.checked_add(amount).ok_or(Error::InvalidAmount)?;
+        if config.max_total_escrow > 0 && new_total > config.max_total_escrow {
+            return Err(Error::InvalidAmount);
+        }
+
+        // ===== CHECKS-EFFECTS-INTERACTIONS =====
+        // All validation above; all state writes below; token transfers last.
+
+        // ----- Effects: write all state before any external call -----
+        escrow.amount = new_amount;
+        env.storage().instance().set(&DataKey::Escrow(escrow_id), &escrow);
+
+        job.escrow_amount = new_amount;
+        env.storage().instance().set(&DataKey::Job(job_id), &job);
+
+        config.total_locked_escrow = new_total;
+        env.storage().instance().set(&DataKey::Config, &config);
+
+        // ----- Interactions: pull the extra tokens from the client -----
+        let usdc_client = TokenClient::new(&env, &config.usdc_token);
+        usdc_client.transfer(&client, &env.current_contract_address(), &amount);
+
+        env.events().publish(
+            (symbol_short!("esc_topup"), job_id, client),
+            (old_amount, new_amount),
+        );
+
+        Ok(())
+    }
+
+    /// #234: Propose a mutually-agreed settlement split for a job's escrow.
+    ///
+    /// Callable by either the client or the assigned agent.  `split_bps` is the
+    /// percentage (in basis points) of the post-fee payout that goes to the
+    /// agent.  Rejected while a dispute is open or the job is closed.
+    pub fn propose_settlement(
+        env: Env,
+        proposer: Address,
+        job_id: u64,
+        split_bps: u32,
+    ) -> Result<(), Error> {
+        proposer.require_auth();
+        Self::ensure_not_paused(&env)?;
+        Self::extend_instance_ttl(&env);
+
+        if split_bps > 10_000 {
+            return Err(Error::InvalidSplit);
+        }
+
+        let config = Self::get_config(&env)?;
+        let job = Self::get_job(&env, job_id)?;
+
+        if job.client != proposer && job.assigned_agent != Some(proposer.clone()) {
+            return Err(Error::Unauthorized);
+        }
+
+        if job.dispute_raised || job.status == JobStatus::Disputed {
+            return Err(Error::DisputeActive);
+        }
+
+        match job.status {
+            JobStatus::Completed
+            | JobStatus::Cancelled
+            | JobStatus::Refunded
+            | JobStatus::Expired => return Err(Error::InvalidJobStatus),
+            _ => {}
+        }
+
+        let escrow_id: u64 = env.storage().instance()
+            .get(&DataKey::EscrowByJob(job_id))
+            .ok_or(Error::EscrowNotFound)?;
+        let escrow = Self::get_escrow(&env, escrow_id)?;
+        if escrow.status != EscrowStatus::Funded {
+            return Err(Error::EscrowNotFunded);
+        }
+
+        let expiry_ledgers = if config.settlement_expiry_ledgers == 0 {
+            DEFAULT_SETTLEMENT_EXPIRY_LEDGERS
+        } else {
+            config.settlement_expiry_ledgers
+        };
+        let expires_at_ledger = env.ledger().sequence().saturating_add(expiry_ledgers);
+
+        let proposal = SettlementProposal {
+            job_id,
+            proposer: proposer.clone(),
+            split_bps,
+            expires_at_ledger,
+        };
+        env.storage().instance().set(&DataKey::Settlement(job_id), &proposal);
+
+        env.events().publish(
+            (symbol_short!("settle_prop"), job_id, proposer),
+            (split_bps, expires_at_ledger),
+        );
+
+        Ok(())
+    }
+
+    /// #234: Accept a pending settlement proposal as the counterparty.
+    ///
+    /// Executes the basis-point split of the escrow funds, closes the job, and
+    /// emits settlement events.  Rejected if the proposal has expired.
+    pub fn accept_settlement(
+        env: Env,
+        counterparty: Address,
+        job_id: u64,
+    ) -> Result<(), Error> {
+        counterparty.require_auth();
+        Self::ensure_not_paused(&env)?;
+        Self::extend_instance_ttl(&env);
+
+        let config = Self::get_config(&env)?;
+        let proposal: SettlementProposal = env.storage().instance()
+            .get(&DataKey::Settlement(job_id))
+            .ok_or(Error::SettlementNotFound)?;
+
+        if env.ledger().sequence() > proposal.expires_at_ledger {
+            return Err(Error::SettlementExpired);
+        }
+
+        let mut job = Self::get_job(&env, job_id)?;
+
+        // Counterparty must be the other party to the job.
+        let is_client = job.client == counterparty;
+        let is_agent = job.assigned_agent == Some(counterparty.clone());
+        if !is_client && !is_agent {
+            return Err(Error::Unauthorized);
+        }
+        if proposal.proposer == counterparty {
+            return Err(Error::Unauthorized);
+        }
+
+        if job.dispute_raised || job.status == JobStatus::Disputed {
+            return Err(Error::DisputeActive);
+        }
+
+        match job.status {
+            JobStatus::Completed
+            | JobStatus::Cancelled
+            | JobStatus::Refunded
+            | JobStatus::Expired => return Err(Error::InvalidJobStatus),
+            _ => {}
+        }
+
+        let escrow_id: u64 = env.storage().instance()
+            .get(&DataKey::EscrowByJob(job_id))
+            .ok_or(Error::EscrowNotFound)?;
+        let mut escrow = Self::get_escrow(&env, escrow_id)?;
+        if escrow.status != EscrowStatus::Funded {
+            return Err(Error::EscrowNotFunded);
+        }
+
+        let fee = (escrow.amount * config.platform_fee_bps as i128) / 10_000;
+        let payout = escrow.amount - fee;
+        let agent_amount = (payout * proposal.split_bps as i128) / 10_000;
+        let client_amount = payout - agent_amount;
+
+        // ===== CHECKS-EFFECTS-INTERACTIONS =====
+        // All validation above; all state writes below; token transfers last.
+
+        // ----- Effects: write all state before any external call -----
+        env.storage().instance().remove(&DataKey::Settlement(job_id));
+
+        escrow.status = EscrowStatus::Released;
+        escrow.released_at = Some(env.ledger().timestamp());
+        env.storage().instance().set(&DataKey::Escrow(escrow_id), &escrow);
+
+        // Release the locked-escrow accounting now that funds have left.
+        let mut updated_config = config.clone();
+        updated_config.total_locked_escrow =
+            (updated_config.total_locked_escrow - escrow.amount).max(0);
+        env.storage().instance().set(&DataKey::Config, &updated_config);
+
+        if agent_amount > 0 {
+            Self::finalize_job_payout(&env, job_id, &mut job, &escrow.agent, agent_amount)?;
+        } else {
+            job.status = JobStatus::Refunded;
+            env.storage().instance().set(&DataKey::Job(job_id), &job);
+        }
+
+        // ----- Interactions: token transfers last -----
+        let usdc_client = TokenClient::new(&env, &config.usdc_token);
+        if fee > 0 {
+            usdc_client.transfer(
+                &env.current_contract_address(),
+                &config.treasury,
+                &fee,
+            );
+        }
+        Self::payout_or_claim(&env, &config, job_id, &escrow.agent, agent_amount);
+        Self::payout_or_claim(&env, &config, job_id, &escrow.client, client_amount);
+
+        env.events().publish(
+            (symbol_short!("settle_acc"), job_id, counterparty),
+            (proposal.split_bps, agent_amount, client_amount),
+        );
+
+        Ok(())
+    }
+
     /// #253: Permissionless, idempotent expiry sweep for open jobs.
     ///
     /// Anyone may call this after `job.deadline` for a job that is still
@@ -3434,6 +3738,11 @@ impl AiAgentMarketplace {
 
     fn has_config(env: &Env) -> bool {
         env.storage().instance().has(&DataKey::Config)
+    }
+
+    /// #234: Read the pending settlement proposal for a job, if any.
+    fn get_settlement(env: &Env, job_id: u64) -> Option<SettlementProposal> {
+        env.storage().instance().get(&DataKey::Settlement(job_id))
     }
 
     /// #103 / #104: Validate every `Config` field.

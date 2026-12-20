@@ -106,8 +106,24 @@ To filter by a specific job id, match the second topic segment against the job i
 | Event | Topics `(symbol, id[, address])` | Data payload |
 |-------|----------------------------------|--------------|
 | `esc_fund` | `(esc_fund, job_id)` | funded amount, token, etc. |
+| `esc_topup` | `(esc_topup, job_id, client)` | `(old_amount, new_amount)` — escrow amount before and after the top-up |
 | `esc_rel` | `(esc_rel, job_id, recipient_address)` | released amount |
 | `esc_ref` | `(esc_ref, job_id, recipient_address)` | refunded amount |
+| `settle_prop` | `(settle_prop, job_id, proposer_address)` | proposed split in basis points (client share / agent share) and the ledger at which the proposal expires |
+| `settle_acc` | `(settle_acc, job_id, acceptor_address)` | executed split amounts paid to the client and the agent |
+
+#### `esc_topup` semantics
+
+- **Client only.** Only the job's client may call `increase_escrow(client, job_id, amount)`. A non-client caller is rejected with an authorization error and no event is emitted.
+- **In-progress only.** The top-up is rejected once the job is completed, cancelled or disputed; no tokens are pulled and no event is emitted.
+- **Success.** On success, the extra tokens are pulled from the client, `Escrow.amount` is updated, and a single `esc_topup` event is emitted with topics `(esc_topup, job_id, client)` and data `(old_amount, new_amount)`. Fee accounting on release uses the updated amount.
+
+#### `settle_prop` / `settle_acc` semantics
+
+- **Either party may propose.** `propose_settlement` may be called by the client or the agent with a split expressed in basis points. A proposal is rejected while a dispute is open, and no `settle_prop` event is emitted.
+- **Counterparty accepts.** `accept_settlement` must be called by the counterparty of the proposer. On success the split is executed, the job is closed, and a single `settle_acc` event is emitted with topics `(settle_acc, job_id, acceptor_address)`.
+- **Expiry.** A proposal expires after a configurable number of ledgers; accepting an expired proposal is rejected and no `settle_acc` event is emitted.
+=======
 
 ### Dispute Events
 
