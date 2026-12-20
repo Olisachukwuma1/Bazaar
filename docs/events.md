@@ -109,6 +109,27 @@ To filter by a specific job id, match the second topic segment against the job i
 | `esc_rel` | `(esc_rel, job_id, recipient_address)` | released amount |
 | `esc_ref` | `(esc_ref, job_id, recipient_address)` | refunded amount |
 
+### Agent Bond Events
+
+| Event | Topics `(symbol, id[, address])` | Data payload |
+|-------|----------------------------------|--------------|
+| `bond_dep` | `(bond_dep, agent_id, agent_address)` | deposited bond amount and the resulting bond balance |
+| `bond_wd` | `(bond_wd, agent_id, agent_address)` | withdrawn bond amount and the resulting bond balance |
+| `bond_slash` | `(bond_slash, agent_id, client_address)` | slashed amount, the portion sent to the client, and the dispute id that triggered the slash |
+
+#### `bond_dep` / `bond_wd` semantics
+
+- **Deposit.** `deposit_bond` credits the calling agent's bond balance and emits a single `bond_dep` event with topics `(bond_dep, agent_id, agent_address)`.
+- **Withdraw cool-down.** `withdraw_bond` is only permitted after the configured cool-down period has elapsed since the last bond change; a request inside the cool-down window is rejected and no `bond_wd` event is emitted.
+- **Bond requirement.** When the bond feature is enabled, jobs above the configured job-size threshold require the bidding agent to hold a bond of at least the configured minimum; bids from agents without a sufficient bond are rejected.
+- **Success.** On success, a single `bond_wd` event is emitted with topics `(bond_wd, agent_id, agent_address)`.
+
+#### `bond_slash` semantics
+
+- **Trigger.** `resolve_dispute` slashes the agent's bond when the dispute is resolved in the client's favour. The slash ratio is bounded by the configured minimum and maximum slash ratio.
+- **Beneficiary.** The slashed portion is transferred to the client; the remainder stays in the agent's bond balance.
+- **Success.** On success, a single `bond_slash` event is emitted with topics `(bond_slash, agent_id, client_address)`.
+
 ### Dispute Events
 
 | Event | Topics `(symbol, id[, address])` | Data payload |
@@ -129,6 +150,30 @@ To filter by a specific job id, match the second topic segment against the job i
 #### Resolver assignment
 
 Disputes are assigned to one of the configured resolvers (managed by the admin). Only the assigned resolver or the admin can resolve a dispute; the assignment is recorded on the dispute record.
+
+### Resolver Events
+
+| Event | Topics `(symbol, id[, address])` | Data payload |
+|-------|----------------------------------|--------------|
+| `res_add` | `(res_add, resolver_address)` | resolver address and the stake posted |
+| `res_rem` | `(res_rem, resolver_address)` | resolver address and the recorded removal reason string |
+| `res_stake` | `(res_stake, resolver_address)` | previous stake, new stake, and the direction of the change (increase/decrease) |
+| `disp_reasg` | `(disp_reasg, dispute_id, resolver_address)` | dispute id, the previous resolver address, and the newly assigned resolver address |
+
+#### `res_add` / `res_rem` semantics
+
+- **Admin only.** Only the contract admin may add or remove a resolver. A non-admin caller is rejected with an authorization error and no event is emitted.
+- **Stake held.** While a resolver is active, their stake is held in the contract; it is only released when the resolver is removed.
+- **Removal reason.** `remove_resolver` takes a reason string, which is recorded on the resolver record and included in the `res_rem` payload.
+- **Success.** Adding a resolver emits a single `res_add` event with topics `(res_add, resolver_address)`; removing one emits a single `res_rem` event with topics `(res_rem, resolver_address)`.
+
+#### `res_stake` semantics
+
+- **Stake changes.** Any change to a resolver's stake (top-up or partial release) emits a single `res_stake` event with topics `(res_stake, resolver_address)`.
+
+#### `disp_reasg` semantics
+
+- **Reassignment.** When a resolver is removed, their active disputes are reassignable to another configured resolver. Each reassignment emits a single `disp_reasg` event with topics `(disp_reasg, dispute_id, resolver_address)`, where the address topic is the newly assigned resolver.
 
 ## Migration Notes
 

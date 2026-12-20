@@ -6301,6 +6301,497 @@ fn test_platform_token_volume_updated_on_refund() {
     assert_eq!(stats.total_volume, 100_000_000);
 }
 
+// ==================== #235: agent bond with slashing ====================
+
+/// Helper: creates a marketplace with the bond feature configured.
+fn create_marketplace_with_bond<'a>(
+    e: &Env,
+    admin: &Address,
+    usdc: &Address,
+    bond_amount: i128,
+    bond_threshold: i128,
+    slash_bps: u32,
+) -> AiAgentMarketplaceClient<'a> {
+    let marketplace = create_marketplace_contract(e, admin, usdc);
+    marketplace.set_bond_config(
+        admin,
+        &Option::Some(bond_amount),
+        &Option::Some(bond_threshold),
+        &Option::Some(slash_bps),
+    );
+    marketplace
+}
+
+/// An agent can deposit a bond and the contract holds it.
+#[test]
+fn test_deposit_bond_holds_funds() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let agent_owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_with_bond(&e, &admin, &usdc.address(), 50_000_000, 100_000_000, 5_000);
+    let usdc_client = TokenClient::new(&e, &usdc.address());
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&agent_owner, &200_000_000);
+
+    let agent_id = marketplace.register_agent(
+        &agent_owner,
+        &String::from_str(&e, "Agent"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &10_000_000,
+        &String::from_str(&e, "ipfs://test"),
+    );
+
+    let before = usdc_client.balance(&agent_owner);
+    marketplace.deposit_bond(&agent_owner, &agent_id, &50_000_000);
+    let after = usdc_client.balance(&agent_owner);
+
+    assert_eq!(before - after, 50_000_000);
+    assert_eq!(marketplace.get_agent_bond(&agent_id), 50_000_000);
+}
+
+/// Withdrawing a bond before the cool-down elapses is rejected.
+#[test]
+fn test_withdraw_bond_before_cooldown_rejected() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let agent_owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_with_bond(&e, &admin, &usdc.address(), 50_000_000, 100_000_000, 5_000);
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&agent_owner, &200_000_000);
+
+    let agent_id = marketplace.register_agent(
+        &agent_owner,
+        &String::from_str(&e, "Agent"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &10_000_000,
+        &String::from_str(&e, "ipfs://test"),
+    );
+
+    marketplace.deposit_bond(&agent_owner, &agent_id, &50_000_000);
+
+    // Immediately after deposit the cool-down has not elapsed.
+    let result = marketplace.try_withdraw_bond(&agent_owner, &agent_id, &50_000_000);
+    assert!(result.is_err());
+    assert_eq!(marketplace.get_agent_bond(&agent_id), 50_000_000);
+}
+
+/// Withdrawing a bond after the cool-down succeeds and returns the funds.
+#[test]
+fn test_withdraw_bond_after_cooldown_succeeds() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let agent_owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_with_bond(&e, &admin, &usdc.address(), 50_000_000, 100_000_000, 5_000);
+    let usdc_client = TokenClient::new(&e, &usdc.address());
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&agent_owner, &200_000_000);
+
+    let agent_id = marketplace.register_agent(
+        &agent_owner,
+        &String::from_str(&e, "Agent"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &10_000_000,
+        &String::from_str(&e, "ipfs://test"),
+    );
+
+    marketplace.deposit_bond(&agent_owner, &agent_id, &50_000_000);
+
+    // Advance past the bond cool-down window.
+    e.ledger().with_mut(|li| {
+        li.timestamp += 30 * 86_400 + 1;
+    });
+
+    let before = usdc_client.balance(&agent_owner);
+    marketplace.withdraw_bond(&agent_owner, &agent_id, &50_000_000);
+    let after = usdc_client.balance(&agent_owner);
+
+    assert_eq!(after - before, 50_000_000);
+    assert_eq!(marketplace.get_agent_bond(&agent_id), 0);
+}
+
+/// A bond is required to bid on jobs above the configured size threshold.
+#[test]
+fn test_bond_required_above_job_size_threshold() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let agent_owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_with_bond(&e, &admin, &usdc.address(), 50_000_000, 100_000_000, 5_000);
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&client_addr, &500_000_000);
+    admin_token.mint(&agent_owner, &200_000_000);
+
+    marketplace.register_agent(
+        &agent_owner,
+        &String::from_str(&e, "Agent"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &10_000_000,
+        &String::from_str(&e, "ipfs://test"),
+    );
+
+    // A large job (above the bond threshold) requires a bond.
+    let big_job = marketplace.post_job(
+        &client_addr,
+        &String::from_str(&e, "BigJob"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &200_000_000,
+        &14,
+    );
+
+    let result = marketplace.try_place_bid(
+        &agent_owner,
+        &big_job,
+        &150_000_000,
+        &7,
+        &String::from_str(&e, "Proposal"),
+    );
+    assert!(result.is_err(), "bond must be required above the threshold");
+
+    // A small job (below the threshold) does not require a bond.
+    let small_job = marketplace.post_job(
+        &client_addr,
+        &String::from_str(&e, "SmallJob"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &50_000_000,
+        &14,
+    );
+    let small_bid = marketplace.place_bid(
+        &agent_owner,
+        &small_job,
+        &40_000_000,
+        &7,
+        &String::from_str(&e, "Proposal"),
+    );
+    assert!(small_bid > 0);
+}
+
+/// When a dispute is resolved in the client's favour, a portion of the
+/// agent's bond is slashed and paid to the client.
+#[test]
+fn test_resolve_dispute_client_favour_slashes_bond_to_client() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let agent_owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_with_bond(&e, &admin, &usdc.address(), 50_000_000, 100_000_000, 5_000);
+    let usdc_client = TokenClient::new(&e, &usdc.address());
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&client_addr, &500_000_000);
+    admin_token.mint(&agent_owner, &200_000_000);
+
+    let agent_id = marketplace.register_agent(
+        &agent_owner,
+        &String::from_str(&e, "Agent"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &10_000_000,
+        &String::from_str(&e, "ipfs://test"),
+    );
+    marketplace.deposit_bond(&agent_owner, &agent_id, &50_000_000);
+
+    let job_id = marketplace.post_job(
+        &client_addr,
+        &String::from_str(&e, "Job"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &100_000_000,
+        &14,
+    );
+    let bid_id = marketplace.place_bid(
+        &agent_owner,
+        &job_id,
+        &100_000_000,
+        &7,
+        &String::from_str(&e, "Proposal"),
+    );
+    marketplace.accept_bid(&client_addr, &job_id, &bid_id);
+    let hash = BytesN::from_array(&e, &[1u8; 32]);
+    marketplace.submit_deliverable(&agent_owner, &job_id, &hash);
+
+    let dispute_id = marketplace.raise_dispute(
+        &client_addr,
+        &job_id,
+        &String::from_str(&e, "not delivered"),
+        &String::from_str(&e, "ipfs://evidence"),
+    );
+
+    let client_before = usdc_client.balance(&client_addr);
+    marketplace.resolve_dispute(&admin, &dispute_id, &DisputeResolution::Client);
+    let client_after = usdc_client.balance(&client_addr);
+
+    // 5% of the 50_000_000 bond is slashed to the client.
+    assert_eq!(client_after - client_before, 2_500_000);
+    assert_eq!(marketplace.get_agent_bond(&agent_id), 47_500_000);
+}
+
+/// The slash ratio is bounded by the configured maximum.
+#[test]
+fn test_slash_ratio_config_bounds_enforced() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    // A slash ratio above 100% (10_000 bps) must be rejected.
+    let result = marketplace.try_set_bond_config(
+        &admin,
+        &Option::Some(50_000_000),
+        &Option::Some(100_000_000),
+        &Option::Some(10_001),
+    );
+    assert!(result.is_err(), "slash ratio above 100% must be rejected");
+
+    // A valid slash ratio is accepted.
+    marketplace.set_bond_config(
+        &admin,
+        &Option::Some(50_000_000),
+        &Option::Some(100_000_000),
+        &Option::Some(5_000),
+    );
+}
+
+// ==================== #236: resolver staking and removal ====================
+
+/// A resolver's stake is held in the contract while they are active.
+#[test]
+fn test_resolver_stake_held_while_active() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let resolver = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+    let usdc_client = TokenClient::new(&e, &usdc.address());
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&resolver, &100_000_000);
+
+    let before = usdc_client.balance(&resolver);
+    marketplace.add_resolver(&admin, &resolver);
+    marketplace.stake_resolver(&resolver, &50_000_000);
+    let after = usdc_client.balance(&resolver);
+
+    assert_eq!(before - after, 50_000_000);
+    assert_eq!(marketplace.get_resolver_stake(&resolver), 50_000_000);
+}
+
+/// The admin can remove a resolver with a recorded reason.
+#[test]
+fn test_admin_remove_resolver_with_reason() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let resolver = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    marketplace.add_resolver(&admin, &resolver);
+    marketplace.remove_resolver_with_reason(
+        &admin,
+        &resolver,
+        &String::from_str(&e, "poor performance"),
+    );
+
+    assert!(!marketplace.get_resolvers().contains(&resolver));
+    let reason = marketplace.get_resolver_removal_reason(&resolver);
+    assert_eq!(reason, Some(String::from_str(&e, "poor performance")));
+}
+
+/// Active disputes assigned to a removed resolver can be reassigned.
+#[test]
+fn test_removed_resolver_active_disputes_reassignable() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let (marketplace, _usdc, _client, _agent, _job_id, dispute_id) =
+        setup_disputed_job(&e);
+
+    let admin = marketplace.get_config().admin;
+    let dispute = marketplace.get_dispute(&dispute_id);
+    let removed = dispute.resolver;
+
+    let replacement = Address::generate(&e);
+    marketplace.add_resolver(&admin, &replacement);
+    marketplace.remove_resolver_with_reason(
+        &admin,
+        &removed,
+        &String::from_str(&e, "poor performance"),
+    );
+
+    marketplace.reassign_dispute(&admin, &dispute_id, &replacement);
+
+    let updated = marketplace.get_dispute(&dispute_id);
+    assert_eq!(updated.resolver, replacement);
+}
+
+// ==================== #239: open jobs by skill index ====================
+
+/// The open-jobs-by-skill index is populated on post and cleared on accept.
+#[test]
+fn test_open_jobs_by_skill_index_cleared_on_accept() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let agent_owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&client_addr, &500_000_000);
+
+    marketplace.register_agent(
+        &agent_owner,
+        &String::from_str(&e, "Agent"),
+        &String::from_str(&e, "Desc"),
+        &Vec::from_array(&e, [String::from_str(&e, "rust")]),
+        &10_000_000,
+        &String::from_str(&e, "ipfs://test"),
+    );
+
+    let job_id = marketplace.post_job(
+        &client_addr,
+        &String::from_str(&e, "Job"),
+        &String::from_str(&e, "Desc"),
+        &Vec::from_array(&e, [String::from_str(&e, "rust")]),
+        &100_000_000,
+        &14,
+    );
+
+    let skill = String::from_str(&e, "rust");
+    assert_eq!(marketplace.get_open_jobs_by_skill(&skill, &0, &10).len(), 1);
+
+    let bid_id = marketplace.place_bid(
+        &agent_owner,
+        &job_id,
+        &100_000_000,
+        &7,
+        &String::from_str(&e, "Proposal"),
+    );
+    marketplace.accept_bid(&client_addr, &job_id, &bid_id);
+
+    assert_eq!(marketplace.get_open_jobs_by_skill(&skill, &0, &10).len(), 0);
+}
+
+/// The open-jobs-by-skill index is cleared on cancel.
+#[test]
+fn test_open_jobs_by_skill_index_cleared_on_cancel() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&client_addr, &500_000_000);
+
+    let job_id = marketplace.post_job(
+        &client_addr,
+        &String::from_str(&e, "Job"),
+        &String::from_str(&e, "Desc"),
+        &Vec::from_array(&e, [String::from_str(&e, "rust")]),
+        &100_000_000,
+        &14,
+    );
+
+    let skill = String::from_str(&e, "rust");
+    assert_eq!(marketplace.get_open_jobs_by_skill(&skill, &0, &10).len(), 1);
+
+    marketplace.cancel_job(&client_addr, &job_id);
+
+    assert_eq!(marketplace.get_open_jobs_by_skill(&skill, &0, &10).len(), 0);
+}
+
+/// The open-jobs-by-skill index is cleared on expiry.
+#[test]
+fn test_open_jobs_by_skill_index_cleared_on_expiry() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let keeper = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&client_addr, &500_000_000);
+
+    let job_id = marketplace.post_job(
+        &client_addr,
+        &String::from_str(&e, "Job"),
+        &String::from_str(&e, "Desc"),
+        &Vec::from_array(&e, [String::from_str(&e, "rust")]),
+        &100_000_000,
+        &14,
+    );
+
+    let skill = String::from_str(&e, "rust");
+    assert_eq!(marketplace.get_open_jobs_by_skill(&skill, &0, &10).len(), 1);
+
+    e.ledger().with_mut(|li| {
+        li.timestamp += 14 * 86_400 + 1;
+    });
+    marketplace.expire_job(&keeper, &job_id);
+
+    assert_eq!(marketplace.get_open_jobs_by_skill(&skill, &0, &10).len(), 0);
+}
+
+/// `get_open_jobs_by_skill` paginates correctly.
+#[test]
+fn test_get_open_jobs_by_skill_pagination() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&client_addr, &1_000_000_000);
+
+    for _ in 0..5 {
+        marketplace.post_job(
+            &client_addr,
+            &String::from_str(&e, "Job"),
+            &String::from_str(&e, "Desc"),
+            &Vec::from_array(&e, [String::from_str(&e, "rust")]),
+            &100_000_000,
+            &14,
+        );
+    }
+
+    let skill = String::from_str(&e, "rust");
+    assert_eq!(marketplace.get_open_jobs_by_skill(&skill, &0, &2).len(), 2);
+    assert_eq!(marketplace.get_open_jobs_by_skill(&skill, &2, &2).len(), 2);
+    assert_eq!(marketplace.get_open_jobs_by_skill(&skill, &4, &2).len(), 1);
+    assert_eq!(marketplace.get_open_jobs_by_skill(&skill, &10, &2).len(), 0);
+}
+
 For `resolve_dispute` while paused - need to set up dispute, then pause, then resolve.
 
 For `reclaim_expired_escrow` while paused - need to set up escrow, advance time, pause, then reclaim.

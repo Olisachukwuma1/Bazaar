@@ -283,6 +283,17 @@ pub struct Config {
     /// #250: When `true`, agents and jobs may only use skills present in the
     /// admin-managed canonical taxonomy.
     pub require_canonical_skills: bool,
+    /// #235: Jobs with a budget strictly above this threshold require the
+    /// bidding agent to hold a bond.  Zero disables the requirement.
+    pub bond_required_above: i128,
+    /// #235: Portion of an agent's bond slashed (in basis points) when a
+    /// dispute is resolved in the client's favour.
+    pub slash_ratio_bps: u32,
+    /// #235: Cool-down, in seconds, between requesting and completing a bond
+    /// withdrawal.
+    pub bond_cooldown_secs: u64,
+    /// #236: Minimum stake required for a dispute resolver to be active.
+    pub resolver_min_stake: i128,
 }
 
 #[contracttype]
@@ -337,6 +348,20 @@ pub enum DataKey {
     TokenVolume(Address),
     /// #252: Per-token cumulative fees.
     TokenFees(Address),
+    /// #235: Agent bond balance held by the contract (keyed by agent owner).
+    AgentBond(Address),
+    /// #235: Ledger timestamp after which an agent may withdraw its bond.
+    BondUnlockAt(Address),
+    /// #236: Stake held for an active dispute resolver.
+    ResolverStake(Address),
+    /// #236: Whether an address is an active (staked) dispute resolver.
+    ResolverActive(Address),
+    /// #236: Disputes currently assigned to a resolver.
+    DisputesByResolver(Address),
+    /// #236: Recorded removal reason for a resolver.
+    ResolverRemovalReason(Address),
+    /// #239: Open job IDs indexed by normalised skill.
+    OpenJobsBySkill(String),
 }
 
 #[contracttype]
@@ -356,6 +381,8 @@ pub struct PlatformStats {
     pub volume_by_token: Map<Address, i128>,
     /// #252: Cumulative fees per token.
     pub fees_by_token: Map<Address, i128>,
+    /// #235: Total bond slashed to clients.
+    pub total_bond_slashed: i128,
 }
 
 #[contracterror]
@@ -2502,7 +2529,11 @@ impl AiAgentMarketplace {
         Ok(())
     }
 
-    /// #116: Admin — add a dispute resolver to the managed set.
+    /// #116 / #236: Admin — add a dispute resolver to the managed set.
+    ///
+    /// #236: The resolver must first have staked at least
+    /// `config.resolver_min_stake` via `stake_resolver`; the stake is held by
+    /// the contract while the resolver is active.
     pub fn add_resolver(env: Env, admin: Address, resolver: Address) -> Result<(), Error> {
         admin.require_auth();
         Self::extend_instance_ttl(&env);
@@ -2512,6 +2543,21 @@ impl AiAgentMarketplace {
             return Err(Error::Unauthorized);
         }
 
+        let already_active: bool = env.storage().instance()
+            .get(&DataKey::ResolverActive(resolver.clone()))
+            .unwrap_or(false);
+        if already_active {
+            return Err(Error::ResolverAlreadyActive);
+        }
+
+        // #236: require the resolver to have staked the minimum amount.
+        let stake: i128 = env.storage().instance()
+            .get(&DataKey::ResolverStake(resolver.clone()))
+            .unwrap_or(0);
+        if stake < config.resolver_min_stake {
+            return Err(Error::InsufficientResolverStake);
+        }
+
         let mut resolvers: Vec<Address> = env.storage().instance()
             .get(&DataKey::Resolvers)
             .unwrap_or(Vec::new(&env));
@@ -2519,17 +2565,97 @@ impl AiAgentMarketplace {
             resolvers.push_back(resolver.clone());
             env.storage().instance().set(&DataKey::Resolvers, &resolvers);
         }
+        env.storage().instance().set(&DataKey::ResolverActive(resolver.clone()), &true);
 
         env.events().publish(
             (symbol_short!("res_add"), admin),
-            resolver,
+            (resolver, stake),
         );
 
         Ok(())
     }
 
-    /// #116: Admin — remove a dispute resolver from the managed set.
-    pub fn remove_resolver(env: Env, admin: Address, resolver: Address) -> Result<(), Error> {
+    /// #236: Resolver stakes funds into the contract.  The stake is held while
+    /// the resolver is active and is required before `add_resolver` succeeds.
+    pub fn stake_resolver(env: Env, resolver: Address, amount: i128) -> Result<(), Error> {
+        resolver.require_auth();
+        Self::extend_instance_ttl(&env);
+        Self::ensure_not_paused(&env)?;
+
+        if amount <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+
+        let config = Self::get_config(&env)?;
+        let prev: i128 = env.storage().instance()
+            .get(&DataKey::ResolverStake(resolver.clone()))
+            .unwrap_or(0);
+        let new_stake = prev.checked_add(amount).ok_or(Error::InvalidAmount)?;
+        env.storage().instance().set(&DataKey::ResolverStake(resolver.clone()), &new_stake);
+
+        // ----- Interactions: token transfer last -----
+        let usdc_client = TokenClient::new(&env, &config.usdc_token);
+        usdc_client.transfer(&resolver, &env.current_contract_address(), &amount);
+
+        env.events().publish(
+            (symbol_short!("res_stake"), resolver),
+            (prev, new_stake),
+        );
+
+        Ok(())
+    }
+
+    /// #236: Resolver withdraws its stake.  Only permitted when the resolver
+    /// is not active (i.e. after `remove_resolver`).
+    pub fn withdraw_resolver_stake(env: Env, resolver: Address) -> Result<(), Error> {
+        resolver.require_auth();
+        Self::extend_instance_ttl(&env);
+
+        let active: bool = env.storage().instance()
+            .get(&DataKey::ResolverActive(resolver.clone()))
+            .unwrap_or(false);
+        if active {
+            return Err(Error::ResolverStillActive);
+        }
+
+        let stake: i128 = env.storage().instance()
+            .get(&DataKey::ResolverStake(resolver.clone()))
+            .unwrap_or(0);
+        if stake <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+
+        env.storage().instance().set(&DataKey::ResolverStake(resolver.clone()), &0i128);
+
+        let config = Self::get_config(&env)?;
+        let usdc_client = TokenClient::new(&env, &config.usdc_token);
+        usdc_client.transfer(&env.current_contract_address(), &resolver, &stake);
+
+        env.events().publish(
+            (symbol_short!("res_unstk"), resolver),
+            (stake, 0i128),
+        );
+
+        Ok(())
+    }
+
+    /// #236: Get the stake held for a resolver.
+    pub fn get_resolver_stake(env: Env, resolver: Address) -> i128 {
+        env.storage().instance()
+            .get(&DataKey::ResolverStake(resolver))
+            .unwrap_or(0)
+    }
+
+    /// #116 / #236: Admin — remove a dispute resolver from the managed set,
+    /// recording a reason string.  Any active disputes assigned to the removed
+    /// resolver are reassigned to another active resolver, or returned to the
+    /// unassigned pool when none is available.
+    pub fn remove_resolver(
+        env: Env,
+        admin: Address,
+        resolver: Address,
+        reason: String,
+    ) -> Result<(), Error> {
         admin.require_auth();
         Self::extend_instance_ttl(&env);
 
@@ -2541,6 +2667,10 @@ impl AiAgentMarketplace {
         let resolvers: Vec<Address> = env.storage().instance()
             .get(&DataKey::Resolvers)
             .unwrap_or(Vec::new(&env));
+        if !resolvers.contains(&resolver) {
+            return Err(Error::NotAResolver);
+        }
+
         let mut updated: Vec<Address> = Vec::new(&env);
         for r in resolvers.iter() {
             if r != resolver {
@@ -2548,10 +2678,224 @@ impl AiAgentMarketplace {
             }
         }
         env.storage().instance().set(&DataKey::Resolvers, &updated);
+        env.storage().instance().set(&DataKey::ResolverActive(resolver.clone()), &false);
+        env.storage().instance().set(
+            &DataKey::ResolverRemovalReason(resolver.clone()),
+            &reason.clone(),
+        );
+
+        // #236: reassign active disputes assigned to the removed resolver.
+        let assigned: Vec<u64> = env.storage().instance()
+            .get(&DataKey::DisputesByResolver(resolver.clone()))
+            .unwrap_or(Vec::new(&env));
+        let mut remaining = Vec::new(&env);
+        for dispute_id in assigned.iter() {
+            if let Ok(mut dispute) = Self::get_dispute(&env, dispute_id) {
+                if dispute.status == DisputeStatus::Resolved {
+                    continue;
+                }
+                // Pick another active resolver if one exists.
+                let mut replacement: Option<Address> = None;
+                for candidate in updated.iter() {
+                    let is_active: bool = env.storage().instance()
+                        .get(&DataKey::ResolverActive(candidate.clone()))
+                        .unwrap_or(false);
+                    if is_active {
+                        replacement = Some(candidate);
+                        break;
+                    }
+                }
+                dispute.resolver = replacement.clone();
+                env.storage().instance().set(&DataKey::Dispute(dispute_id), &dispute);
+                if let Some(new_res) = replacement {
+                    let mut list: Vec<u64> = env.storage().instance()
+                        .get(&DataKey::DisputesByResolver(new_res.clone()))
+                        .unwrap_or(Vec::new(&env));
+                    if !list.contains(&dispute_id) {
+                        list.push_back(dispute_id);
+                        env.storage().instance()
+                            .set(&DataKey::DisputesByResolver(new_res), &list);
+                    }
+                } else {
+                    remaining.push_back(dispute_id);
+                }
+            }
+        }
+        env.storage().instance()
+            .set(&DataKey::DisputesByResolver(resolver.clone()), &remaining);
 
         env.events().publish(
             (symbol_short!("res_rem"), admin),
-            resolver,
+            (resolver, reason),
+        );
+
+        Ok(())
+    }
+
+    /// #236: Get the recorded removal reason for a resolver, if any.
+    pub fn get_resolver_removal_reason(env: Env, resolver: Address) -> Option<String> {
+        env.storage().instance()
+            .get(&DataKey::ResolverRemovalReason(resolver))
+    }
+
+    /// #235: Agent deposits (or tops up) its bond.  Funds are held by the
+    /// contract and are slashed when the agent loses a dispute.
+    pub fn deposit_bond(env: Env, agent_owner: Address, amount: i128) -> Result<(), Error> {
+        agent_owner.require_auth();
+        Self::extend_instance_ttl(&env);
+        Self::ensure_not_paused(&env)?;
+
+        if amount <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+
+        let config = Self::get_config(&env)?;
+        let prev: i128 = env.storage().instance()
+            .get(&DataKey::AgentBond(agent_owner.clone()))
+            .unwrap_or(0);
+        let new_balance = prev.checked_add(amount).ok_or(Error::InvalidAmount)?;
+        env.storage().instance().set(&DataKey::AgentBond(agent_owner.clone()), &new_balance);
+        // A fresh deposit resets any pending withdrawal unlock.
+        env.storage().instance().remove(&DataKey::BondUnlockAt(agent_owner.clone()));
+
+        // ----- Interactions: token transfer last -----
+        let usdc_client = TokenClient::new(&env, &config.usdc_token);
+        usdc_client.transfer(&agent_owner, &env.current_contract_address(), &amount);
+
+        env.events().publish(
+            (symbol_short!("bond_dep"), agent_owner),
+            (prev, new_balance),
+        );
+
+        Ok(())
+    }
+
+    /// #235: Request a bond withdrawal.  Starts the cool-down period; the
+    /// actual withdrawal is performed by `withdraw_bond` once the cool-down
+    /// has elapsed.
+    pub fn request_bond_withdrawal(env: Env, agent_owner: Address) -> Result<(), Error> {
+        agent_owner.require_auth();
+        Self::extend_instance_ttl(&env);
+
+        let balance: i128 = env.storage().instance()
+            .get(&DataKey::AgentBond(agent_owner.clone()))
+            .unwrap_or(0);
+        if balance <= 0 {
+            return Err(Error::BondNotFound);
+        }
+
+        let config = Self::get_config(&env)?;
+        let cooldown = if config.bond_cooldown_secs == 0 {
+            DEFAULT_BOND_COOLDOWN_SECS
+        } else {
+            config.bond_cooldown_secs
+        };
+        let unlock_at = env.ledger().timestamp().saturating_add(cooldown);
+        env.storage().instance().set(&DataKey::BondUnlockAt(agent_owner.clone()), &unlock_at);
+
+        env.events().publish(
+            (symbol_short!("bond_req"), agent_owner),
+            unlock_at,
+        );
+
+        Ok(())
+    }
+
+    /// #235: Withdraw the agent's bond once the cool-down has elapsed.
+    pub fn withdraw_bond(env: Env, agent_owner: Address) -> Result<(), Error> {
+        agent_owner.require_auth();
+        Self::extend_instance_ttl(&env);
+
+        let balance: i128 = env.storage().instance()
+            .get(&DataKey::AgentBond(agent_owner.clone()))
+            .unwrap_or(0);
+        if balance <= 0 {
+            return Err(Error::BondNotFound);
+        }
+
+        let unlock_at: u64 = env.storage().instance()
+            .get(&DataKey::BondUnlockAt(agent_owner.clone()))
+            .ok_or(Error::BondCooldownActive)?;
+        if env.ledger().timestamp() < unlock_at {
+            return Err(Error::BondCooldownActive);
+        }
+
+        env.storage().instance().set(&DataKey::AgentBond(agent_owner.clone()), &0i128);
+        env.storage().instance().remove(&DataKey::BondUnlockAt(agent_owner.clone()));
+
+        let config = Self::get_config(&env)?;
+        let usdc_client = TokenClient::new(&env, &config.usdc_token);
+        usdc_client.transfer(&env.current_contract_address(), &agent_owner, &balance);
+
+        env.events().publish(
+            (symbol_short!("bond_wd"), agent_owner),
+            (balance, 0i128),
+        );
+
+        Ok(())
+    }
+
+    /// #235: Get the bond balance held for an agent owner.
+    pub fn get_agent_bond(env: Env, agent_owner: Address) -> i128 {
+        env.storage().instance()
+            .get(&DataKey::AgentBond(agent_owner))
+            .unwrap_or(0)
+    }
+
+    /// #235: Admin sets the bond policy: job-size threshold, slash ratio and
+    /// cool-down.  The slash ratio is bounded by `MAX_SLASH_RATIO_BPS`.
+    pub fn set_bond_config(
+        env: Env,
+        admin: Address,
+        bond_required_above: i128,
+        slash_ratio_bps: u32,
+        bond_cooldown_secs: u64,
+    ) -> Result<(), Error> {
+        admin.require_auth();
+        Self::extend_instance_ttl(&env);
+
+        let mut config = Self::get_config(&env)?;
+        if config.admin != admin {
+            return Err(Error::Unauthorized);
+        }
+        if slash_ratio_bps > MAX_SLASH_RATIO_BPS {
+            return Err(Error::InvalidSlashRatio);
+        }
+        if bond_required_above < 0 {
+            return Err(Error::InvalidConfig);
+        }
+        config.bond_required_above = bond_required_above;
+        config.slash_ratio_bps = slash_ratio_bps;
+        config.bond_cooldown_secs = bond_cooldown_secs;
+        Self::validate_config(&config)?;
+        env.storage().instance().set(&DataKey::Config, &config);
+
+        env.events().publish(
+            (symbol_short!("bond_cfg"), admin),
+            (bond_required_above, slash_ratio_bps, bond_cooldown_secs),
+        );
+
+        Ok(())
+    }
+
+    /// #236: Admin sets the minimum resolver stake.
+    pub fn set_resolver_min_stake(env: Env, admin: Address, min_stake: i128) -> Result<(), Error> {
+        admin.require_auth();
+        Self::extend_instance_ttl(&env);
+
+        let mut config = Self::get_config(&env)?;
+        if config.admin != admin {
+            return Err(Error::Unauthorized);
+        }
+        if min_stake < 0 {
+            return Err(Error::InvalidConfig);
+        }
+        config.resolver_min_stake = min_stake;
+        env.storage().instance().set(&DataKey::Config, &config);
+
+        env.events().publish(
+            (symbol_short!("res_min"), admin),
+            min_stake,
         );
 
         Ok(())
@@ -2562,6 +2906,13 @@ impl AiAgentMarketplace {
         env.storage().instance()
             .get(&DataKey::Resolvers)
             .unwrap_or(Vec::new(&env))
+    }
+
+    /// #239: Remove a job from the open-jobs-by-skill index.
+    pub fn remove_open_job_from_index(env: Env, job_id: u64) -> Result<(), Error> {
+        let job = Self::get_job(&env, job_id)?;
+        Self::unindex_open_job(&env, job_id, &job.required_skills);
+        Ok(())
     }
 
     /// #253: Permissionless, idempotent expiry sweep for open jobs.
@@ -2878,6 +3229,30 @@ impl AiAgentMarketplace {
             .get(&DataKey::ReviewsByReviewee(reviewee))
             .unwrap_or(Vec::new(&env));
         Self::paginate(&env, &all, offset, limit)
+    }
+
+    /// #239: Get open jobs by skill (paginated).
+    ///
+    /// Returns a slice of the open job-ID list for the given normalised skill
+    /// starting at `offset` with at most `limit` entries.
+    pub fn get_open_jobs_by_skill(
+        env: Env,
+        skill: String,
+        offset: u64,
+        limit: u64,
+    ) -> Vec<u64> {
+        let all: Vec<u64> = env.storage().instance()
+            .get(&DataKey::OpenJobsBySkill(skill))
+            .unwrap_or(Vec::new(&env));
+        Self::paginate(&env, &all, offset, limit)
+    }
+
+    /// #239: Total number of open jobs indexed for a normalised skill.
+    pub fn get_open_jobs_by_skill_count(env: Env, skill: String) -> u64 {
+        let all: Vec<u64> = env.storage().instance()
+            .get(&DataKey::OpenJobsBySkill(skill))
+            .unwrap_or(Vec::new(&env));
+        all.len() as u64
     }
 
     /// Get agents by skill (paginated).
@@ -3477,11 +3852,27 @@ impl AiAgentMarketplace {
         {
             return Err(Error::InvalidConfig);
         }
+        // #235: slash ratio must be within the configured bounds.
+        if config.slash_ratio_bps > MAX_SLASH_RATIO_BPS {
+            return Err(Error::InvalidConfig);
+        }
+        if config.bond_required_above < 0 {
+            return Err(Error::InvalidConfig);
+        }
+        if config.resolver_min_stake < 0 {
+            return Err(Error::InvalidConfig);
+        }
         Ok(())
     }
 
     /// #253: Cap on the keeper reward paid from accrued platform fees.
     const KEEPER_REWARD_CAP: i128 = 1_000_000;
+
+    /// #235: Upper bound on the configurable slash ratio (50%).
+    const MAX_SLASH_RATIO_BPS: u32 = 5_000;
+
+    /// #235: Default bond cool-down (7 days).
+    const DEFAULT_BOND_COOLDOWN_SECS: u64 = 7 * 24 * 60 * 60;
 
     /// #172: Extend the contract instance TTL.  Called on every entrypoint so
     /// the instance never expires while the contract is in use.
@@ -3639,6 +4030,113 @@ impl AiAgentMarketplace {
         let idx = (counter % resolvers.len() as u64) as u32;
         env.storage().instance().set(&DataKey::ResolverCounter, &(counter + 1));
         resolvers.get(idx).ok_or(Error::ResolverNotFound)
+    }
+
+    /// #239: Normalise a skill name for indexing (trim + lowercase).
+    fn normalise_skill(env: &Env, skill: &String) -> String {
+        let raw = skill.to_string();
+        let mut out = String::from_str(env, "");
+        for b in raw.as_bytes().iter() {
+            if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+                continue;
+            }
+            let lower = if b >= b'A' && b <= b'Z' { b + 32 } else { b };
+            // Build via a single-byte string; Soroban String supports push.
+            let mut buf = [0u8; 1];
+            buf[0] = lower;
+            if let Ok(chunk) = core::str::from_utf8(&buf) {
+                let s = String::from_str(env, chunk);
+                out = out.concat(&s);
+            }
+        }
+        out
+    }
+
+    /// #239: Add a job to the open-jobs-by-skill index for each skill.
+    fn index_open_job(env: &Env, job_id: u64, skills: &Vec<String>) {
+        for skill in skills.iter() {
+            let key = Self::normalise_skill(env, &skill);
+            let mut list: Vec<u64> = env.storage().instance()
+                .get(&DataKey::OpenJobsBySkill(key.clone()))
+                .unwrap_or(Vec::new(env));
+            if !list.contains(&job_id) {
+                list.push_back(job_id);
+                env.storage().instance().set(&DataKey::OpenJobsBySkill(key), &list);
+            }
+        }
+    }
+
+    /// #239: Remove a job from the open-jobs-by-skill index for each skill.
+    fn unindex_open_job(env: &Env, job_id: u64, skills: &Vec<String>) {
+        for skill in skills.iter() {
+            let key = Self::normalise_skill(env, &skill);
+            let list: Vec<u64> = env.storage().instance()
+                .get(&DataKey::OpenJobsBySkill(key.clone()))
+                .unwrap_or(Vec::new(env));
+            let mut updated: Vec<u64> = Vec::new(env);
+            for id in list.iter() {
+                if id != job_id {
+                    updated.push_back(id);
+                }
+            }
+            env.storage().instance().set(&DataKey::OpenJobsBySkill(key), &updated);
+        }
+    }
+
+    /// #235: Returns `true` when the agent owner holds a bond.
+    fn has_bond(env: &Env, agent_owner: &Address) -> bool {
+        let balance: i128 = env.storage().instance()
+            .get(&DataKey::AgentBond(agent_owner.clone()))
+            .unwrap_or(0);
+        balance > 0
+    }
+
+    /// #235: Slash a portion of the agent's bond and pay it to the client.
+    /// Returns the amount slashed.
+    fn slash_bond(
+        env: &Env,
+        config: &Config,
+        agent_owner: &Address,
+        client: &Address,
+        job_id: u64,
+    ) -> i128 {
+        let balance: i128 = env.storage().instance()
+            .get(&DataKey::AgentBond(agent_owner.clone()))
+            .unwrap_or(0);
+        if balance <= 0 || config.slash_ratio_bps == 0 {
+            return 0;
+        }
+        let slash = (balance * config.slash_ratio_bps as i128) / 10_000;
+        if slash <= 0 {
+            return 0;
+        }
+        let remaining = balance - slash;
+        env.storage().instance().set(&DataKey::AgentBond(agent_owner.clone()), &remaining);
+
+        let mut stats = Self::get_platform_stats(env).unwrap_or(PlatformStats {
+            total_agents: 0,
+            total_jobs: 0,
+            total_volume: 0,
+            total_fees_collected: 0,
+            total_disputes: 0,
+            avg_job_completion_time: 0,
+            open_jobs: 0,
+            active_agents: 0,
+            volume_by_token: Map::new(env),
+            fees_by_token: Map::new(env),
+            total_bond_slashed: 0,
+        });
+        stats.total_bond_slashed = stats.total_bond_slashed.saturating_add(slash);
+        env.storage().instance().set(&DataKey::PlatformStats, &stats);
+
+        Self::payout_or_claim(env, config, job_id, client, slash);
+
+        env.events().publish(
+            (symbol_short!("slashed"), job_id),
+            (agent_owner.clone(), client.clone(), slash),
+        );
+
+        slash
     }
 
     fn ensure_not_paused(env: &Env) -> Result<(), Error> {
