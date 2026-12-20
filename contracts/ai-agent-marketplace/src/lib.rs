@@ -356,6 +356,10 @@ pub struct PlatformStats {
     pub volume_by_token: Map<Address, i128>,
     /// #252: Cumulative fees per token.
     pub fees_by_token: Map<Address, i128>,
+    /// #58: Number of jobs that have actually completed.  Used as the
+    /// denominator for `avg_job_completion_time` so that posting unrelated
+    /// jobs does not dilute the average.
+    pub total_jobs_completed: u64,
 }
 
 #[contracterror]
@@ -764,7 +768,10 @@ impl AiAgentMarketplace {
             let mut skill_agents: Vec<u64> = env.storage().instance()
                 .get(&DataKey::SkillAgents(skill.clone()))
                 .unwrap_or(Vec::new(&env));
-            skill_agents.push_back(agent_id);
+            // #55: never index the same agent twice for a skill.
+            if !skill_agents.contains(&agent_id) {
+                skill_agents.push_back(agent_id);
+            }
             env.storage().instance().set(&DataKey::SkillAgents(skill.clone()), &skill_agents);
         }
 
@@ -829,6 +836,36 @@ impl AiAgentMarketplace {
         }
         if let Some(uri) = metadata_uri {
             agent.metadata_uri = uri;
+        }
+
+        // #55: keep the skill-to-agent index in sync when skills change.
+        let old_skills = Self::get_agent(&env, agent_id)?.skills;
+        let new_skills = agent.skills.clone();
+        for old_skill in old_skills.iter() {
+            if !new_skills.contains(&old_skill) {
+                let mut skill_agents: Vec<u64> = env.storage().instance()
+                    .get(&DataKey::SkillAgents(old_skill.clone()))
+                    .unwrap_or(Vec::new(&env));
+                let mut deduped: Vec<u64> = Vec::new(&env);
+                for indexed_id in skill_agents.iter() {
+                    if *indexed_id != agent_id && !deduped.contains(&indexed_id) {
+                        deduped.push_back(*indexed_id);
+                    }
+                }
+                skill_agents = deduped;
+                env.storage().instance().set(&DataKey::SkillAgents(old_skill.clone()), &skill_agents);
+            }
+        }
+        for new_skill in new_skills.iter() {
+            if !old_skills.contains(&new_skill) {
+                let mut skill_agents: Vec<u64> = env.storage().instance()
+                    .get(&DataKey::SkillAgents(new_skill.clone()))
+                    .unwrap_or(Vec::new(&env));
+                if !skill_agents.contains(&agent_id) {
+                    skill_agents.push_back(agent_id);
+                }
+                env.storage().instance().set(&DataKey::SkillAgents(new_skill.clone()), &skill_agents);
+            }
         }
 
         env.storage().instance().set(&DataKey::Agent(agent_id), &agent);
@@ -1478,9 +1515,14 @@ impl AiAgentMarketplace {
             }
         }
 
-        // Calculate platform fee
-        let platform_fee = (bid.amount * config.platform_fee_bps as i128) / 10000;
-        let escrow_amount = bid.amount + platform_fee;
+        // Calculate platform fee (#57: overflow-safe).
+        let platform_fee = bid
+            .amount
+            .checked_mul(config.platform_fee_bps as i128)
+            .ok_or(Error::InvalidBudget)?
+            .checked_div(10000)
+            .ok_or(Error::InvalidBudget)?;
+        let escrow_amount = bid.amount.checked_add(platform_fee).ok_or(Error::InvalidBudget)?;
 
         // Enforce the total locked escrow cap before moving any funds.
         if config.total_locked_escrow + escrow_amount > config.max_total_escrow {
@@ -1550,10 +1592,13 @@ impl AiAgentMarketplace {
 
         Self::incr_active_jobs(&env, &bid.agent);
 
-        // Update stats
+        // Update stats (#57: overflow-safe accumulation).
         let mut stats = Self::get_platform_stats(&env)?;
-        stats.total_volume += bid.amount;
-        stats.total_fees_collected += platform_fee;
+        stats.total_volume = stats.total_volume.checked_add(bid.amount).unwrap_or(i128::MAX);
+        stats.total_fees_collected = stats
+            .total_fees_collected
+            .checked_add(platform_fee)
+            .unwrap_or(i128::MAX);
         stats.open_jobs = stats.open_jobs.saturating_sub(1);
         env.storage().instance().set(&DataKey::PlatformStats, &stats);
 
@@ -3582,7 +3627,8 @@ impl AiAgentMarketplace {
             .ok_or(Error::AgentNotFound)?;
         let mut agent = Self::get_agent(env, agent_id)?;
         agent.total_jobs_completed = agent.total_jobs_completed.saturating_add(1);
-        agent.total_earnings += agent_amount;
+        // #57: overflow-safe earnings accumulation.
+        agent.total_earnings = agent.total_earnings.checked_add(agent_amount).unwrap_or(i128::MAX);
         agent.lifetime_earnings = agent.lifetime_earnings.saturating_add(agent_amount);
         env.storage().instance().set(&DataKey::Agent(agent_id), &agent);
 
@@ -3599,10 +3645,22 @@ impl AiAgentMarketplace {
         env.storage().instance().set(&DataKey::Job(job_id), job);
 
         // Update platform stats (average completion time).
+        // #58: the average is computed over completed jobs only, so posting
+        // unrelated jobs no longer dilutes it.  #57: arithmetic is checked.
         let mut stats = Self::get_platform_stats(env)?;
         let elapsed = now.saturating_sub(job.created_at);
-        stats.avg_job_completion_time =
-            (stats.avg_job_completion_time * stats.total_jobs + elapsed) / (stats.total_jobs + 1);
+        let completed_before = stats.total_jobs_completed;
+        stats.total_jobs_completed = completed_before.saturating_add(1);
+        if completed_before == 0 {
+            stats.avg_job_completion_time = elapsed;
+        } else {
+            let weighted = stats
+                .avg_job_completion_time
+                .checked_mul(completed_before)
+                .and_then(|v| v.checked_add(elapsed))
+                .and_then(|v| v.checked_div(completed_before.saturating_add(1)));
+            stats.avg_job_completion_time = weighted.unwrap_or(stats.avg_job_completion_time);
+        }
         env.storage().instance().set(&DataKey::PlatformStats, &stats);
 
         // #252: record per-token volume (fee-exclusive payout to agent).
@@ -3611,7 +3669,11 @@ impl AiAgentMarketplace {
 
         // Release the locked-escrow accounting now that funds have left.
         let mut config = Self::get_config(env)?;
-        config.total_locked_escrow = (config.total_locked_escrow - job.escrow_amount).max(0);
+        config.total_locked_escrow = config
+            .total_locked_escrow
+            .checked_sub(job.escrow_amount)
+            .unwrap_or(0)
+            .max(0);
         env.storage().instance().set(&DataKey::Config, &config);
 
         Self::extend_instance_ttl(env);

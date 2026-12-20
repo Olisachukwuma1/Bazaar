@@ -74,7 +74,13 @@ jobs:
           RUSTDOCFLAGS: "-D warnings"
 
       - name: Build
-        run: cargo build --target wasm32-unknown-unknown --release
+        run: |
+          cargo build --target wasm32-unknown-unknown --release
+          SIZE=$(wc -c < target/wasm32-unknown-unknown/release/ai_agent_marketplace.wasm)
+          echo "Release WASM size: $((SIZE / 1024)) KB ($SIZE bytes)"
+          if [ "$SIZE" -gt 1000000 ]; then
+            echo "::warning::WASM exceeds 1MB"
+          fi
         
       - name: Test
         run: cargo test --all
@@ -96,6 +102,15 @@ jobs:
           cargo test --all skill_verifier
           cargo test --all set_paused
           cargo test --all ttl
+
+      # Regression coverage for the skill-to-agent index staying in sync when
+      # an agent updates its skills (#55) and the end-to-end happy path with
+      # fee accounting (#59). Run explicitly so a regression fails CI even if
+      # test filtering elsewhere changes.
+      - name: Test skill index sync & lifecycle suites
+        run: |
+          cargo test --all update_agent
+          cargo test --all lifecycle
 
       # Fails if any entrypoint exceeds 70% of the mainnet CPU or memory
       # limits (see docs/BUDGETS.md).
