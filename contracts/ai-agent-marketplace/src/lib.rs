@@ -3436,7 +3436,7 @@ impl AiAgentMarketplace {
         env.storage().instance().has(&DataKey::Config)
     }
 
-    /// #103 / #104: Validate every `Config` field.
+    /// #103 / #104 / #56: Validate every `Config` field.
     ///
     /// Rules:
     /// - `min_job_budget` must be strictly positive (`> 0`), otherwise
@@ -3445,7 +3445,9 @@ impl AiAgentMarketplace {
     ///   `escrow_expiry_days` must be strictly positive (`> 0`); a zero
     ///   deadline cap would make `post_job` always fail.
     /// - `platform_fee_bps` and `platform_fee_bps_dispute` must be within
-    ///   `0..=10000` basis points (0% to 100%).
+    ///   `0..=MAX_FEE_BPS` (0% to 10%).  `MAX_FEE_BPS` is well below the
+    ///   10000 basis-point ceiling so a compromised admin cannot set a
+    ///   punitive 100% fee; values above it (including > 10000) are rejected.
     /// - `min_agent_reputation_to_bid` must be within `0..=100` because
     ///   reputation is stored as a 0-100 score (rating * 20).
     ///
@@ -3463,10 +3465,10 @@ impl AiAgentMarketplace {
         if config.escrow_expiry_days == 0 {
             return Err(Error::InvalidConfig);
         }
-        if config.platform_fee_bps > MAX_PLATFORM_FEE_BPS {
+        if config.platform_fee_bps > MAX_FEE_BPS {
             return Err(Error::InvalidConfig);
         }
-        if config.platform_fee_bps_dispute > 10000 {
+        if config.platform_fee_bps_dispute > MAX_FEE_BPS {
             return Err(Error::InvalidConfig);
         }
         if config.min_agent_reputation_to_bid > 100 {
@@ -3907,3 +3909,12 @@ mod stress_test;
 
 #[cfg(test)]
 mod failure_atomicity_test;
+
+#[cfg(test)]
+mod dispute_lifecycle_test;
+
+#[cfg(test)]
+mod admin_config_test;
+
+#[cfg(test)]
+mod invariant_test;
