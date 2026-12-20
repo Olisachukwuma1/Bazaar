@@ -139,6 +139,17 @@ pub struct Claimable {
     pub created_at: u64,
 }
 
+/// #248: Verifier metadata record stored in the registry.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VerifierRecord {
+    pub verifier: Address,
+    pub name: String,
+    pub uri: String,
+    pub allowed_skills: Vec<String>,
+    pub updated_at: u64,
+}
+
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum EscrowStatus {
@@ -283,17 +294,12 @@ pub struct Config {
     /// #250: When `true`, agents and jobs may only use skills present in the
     /// admin-managed canonical taxonomy.
     pub require_canonical_skills: bool,
-    /// #235: Jobs with a budget strictly above this threshold require the
-    /// bidding agent to hold a bond.  Zero disables the requirement.
-    pub bond_required_above: i128,
-    /// #235: Portion of an agent's bond slashed (in basis points) when a
-    /// dispute is resolved in the client's favour.
-    pub slash_ratio_bps: u32,
-    /// #235: Cool-down, in seconds, between requesting and completing a bond
-    /// withdrawal.
-    pub bond_cooldown_secs: u64,
-    /// #236: Minimum stake required for a dispute resolver to be active.
-    pub resolver_min_stake: i128,
+    /// #244: Max open jobs per client (0 = unlimited).
+    pub max_open_jobs_per_client: u32,
+    /// #244: Max jobs per ledger window (0 = unlimited).
+    pub max_jobs_per_window: u32,
+    /// #244: Rate-limit window length in ledgers.
+    pub job_rate_window_ledgers: u64,
 }
 
 #[contracttype]
@@ -348,20 +354,12 @@ pub enum DataKey {
     TokenVolume(Address),
     /// #252: Per-token cumulative fees.
     TokenFees(Address),
-    /// #235: Agent bond balance held by the contract (keyed by agent owner).
-    AgentBond(Address),
-    /// #235: Ledger timestamp after which an agent may withdraw its bond.
-    BondUnlockAt(Address),
-    /// #236: Stake held for an active dispute resolver.
-    ResolverStake(Address),
-    /// #236: Whether an address is an active (staked) dispute resolver.
-    ResolverActive(Address),
-    /// #236: Disputes currently assigned to a resolver.
-    DisputesByResolver(Address),
-    /// #236: Recorded removal reason for a resolver.
-    ResolverRemovalReason(Address),
-    /// #239: Open job IDs indexed by normalised skill.
-    OpenJobsBySkill(String),
+    ClientOpenJobs(Address),
+    ClientJobWindow(Address, u64),
+    PortfolioByAgent(Address),
+    PortfolioHidden(u64),
+    VerifierInfo(Address),
+    VerifierList,
 }
 
 #[contracttype]
@@ -381,8 +379,10 @@ pub struct PlatformStats {
     pub volume_by_token: Map<Address, i128>,
     /// #252: Cumulative fees per token.
     pub fees_by_token: Map<Address, i128>,
-    /// #235: Total bond slashed to clients.
-    pub total_bond_slashed: i128,
+    /// #58: Number of jobs that have actually completed.  Used as the
+    /// denominator for `avg_job_completion_time` so that posting unrelated
+    /// jobs does not dilute the average.
+    pub total_jobs_completed: u64,
 }
 
 #[contracterror]
@@ -467,6 +467,15 @@ pub enum Error {
     MaxActiveJobsReached = 60,
     /// #133: Returned by `accept_bid` when the bid's `valid_until` has passed.
     BidExpired = 61,
+    MaxOpenJobsReached = 62,
+    JobRateLimitExceeded = 63,
+    JobNotCompletedByAgent = 64,
+    PortfolioItemExists = 65,
+    PortfolioVetoed = 66,
+    PortfolioFull = 67,
+    SkillNotInVerifierScope = 68,
+    VerifierAlreadyRegistered = 69,
+    VerifierNotFound = 70,
 }
 
 /// #172: Minimum TTL (in ledgers) we keep on persistent records.  At ~5s per
@@ -508,6 +517,12 @@ pub const DEFAULT_MAX_ACTIVE_JOBS_PER_AGENT: u32 = 0;
 pub const DEFAULT_BID_VALIDITY_DAYS: u64 = 7;
 /// #133: Default upper bound on a bid's validity.
 pub const DEFAULT_MAX_BID_VALIDITY_DAYS: u64 = 30;
+/// #243: Hard cap on blocklist entries (~32 B/entry => <= ~32 KB instance storage).
+pub const MAX_BLOCKLIST_LEN: u32 = 1_000;
+/// #244: Default ledger window for per-client job rate limiting (~1 day at 5s/ledger).
+pub const DEFAULT_JOB_RATE_WINDOW_LEDGERS: u64 = 17_280;
+/// #247: Hard cap on portfolio entries per agent to keep storage and getters bounded.
+pub const MAX_PORTFOLIO_ITEMS: u32 = 50;
 
 #[contract]
 pub struct AiAgentMarketplace;
@@ -590,6 +605,9 @@ impl AiAgentMarketplace {
             default_bid_validity_days: DEFAULT_BID_VALIDITY_DAYS,
             max_bid_validity_days: DEFAULT_MAX_BID_VALIDITY_DAYS,
             require_canonical_skills: false,
+            max_open_jobs_per_client: 0,
+            max_jobs_per_window: 0,
+            job_rate_window_ledgers: DEFAULT_JOB_RATE_WINDOW_LEDGERS,
         };
 
         // #103 / #104: validate every field before persisting.
@@ -686,6 +704,10 @@ impl AiAgentMarketplace {
         let mut denylist: Map<Address, bool> = env.storage().instance()
             .get(&DataKey::Denylist)
             .unwrap_or(Map::new(&env));
+        // #243: bound instance storage growth (at most MAX_BLOCKLIST_LEN entries).
+        if !denylist.contains_key(address.clone()) && denylist.len() >= MAX_BLOCKLIST_LEN {
+            return Err(Error::InvalidConfig);
+        }
         denylist.set(address.clone(), true);
         env.storage().instance().set(&DataKey::Denylist, &denylist);
 
@@ -741,6 +763,7 @@ impl AiAgentMarketplace {
     ) -> Result<u64, Error> {
         owner.require_auth();
         Self::ensure_not_paused(&env)?;
+        Self::ensure_not_denylisted(&env, &owner)?;
         Self::extend_instance_ttl(&env);
 
         let config = Self::get_config(&env)?;
@@ -791,7 +814,10 @@ impl AiAgentMarketplace {
             let mut skill_agents: Vec<u64> = env.storage().instance()
                 .get(&DataKey::SkillAgents(skill.clone()))
                 .unwrap_or(Vec::new(&env));
-            skill_agents.push_back(agent_id);
+            // #55: never index the same agent twice for a skill.
+            if !skill_agents.contains(&agent_id) {
+                skill_agents.push_back(agent_id);
+            }
             env.storage().instance().set(&DataKey::SkillAgents(skill.clone()), &skill_agents);
         }
 
@@ -856,6 +882,36 @@ impl AiAgentMarketplace {
         }
         if let Some(uri) = metadata_uri {
             agent.metadata_uri = uri;
+        }
+
+        // #55: keep the skill-to-agent index in sync when skills change.
+        let old_skills = Self::get_agent(&env, agent_id)?.skills;
+        let new_skills = agent.skills.clone();
+        for old_skill in old_skills.iter() {
+            if !new_skills.contains(&old_skill) {
+                let mut skill_agents: Vec<u64> = env.storage().instance()
+                    .get(&DataKey::SkillAgents(old_skill.clone()))
+                    .unwrap_or(Vec::new(&env));
+                let mut deduped: Vec<u64> = Vec::new(&env);
+                for indexed_id in skill_agents.iter() {
+                    if *indexed_id != agent_id && !deduped.contains(&indexed_id) {
+                        deduped.push_back(*indexed_id);
+                    }
+                }
+                skill_agents = deduped;
+                env.storage().instance().set(&DataKey::SkillAgents(old_skill.clone()), &skill_agents);
+            }
+        }
+        for new_skill in new_skills.iter() {
+            if !old_skills.contains(&new_skill) {
+                let mut skill_agents: Vec<u64> = env.storage().instance()
+                    .get(&DataKey::SkillAgents(new_skill.clone()))
+                    .unwrap_or(Vec::new(&env));
+                if !skill_agents.contains(&agent_id) {
+                    skill_agents.push_back(agent_id);
+                }
+                env.storage().instance().set(&DataKey::SkillAgents(new_skill.clone()), &skill_agents);
+            }
         }
 
         env.storage().instance().set(&DataKey::Agent(agent_id), &agent);
@@ -960,6 +1016,14 @@ impl AiAgentMarketplace {
         if Self::is_verifier_demoted(&env, &verifier) {
             return Err(Error::VerifierNotAuthorized);
         }
+        // #248: enforce allowed_skills scope when the verifier has a registry record.
+        if let Some(rec) = env.storage().instance()
+            .get::<DataKey, VerifierRecord>(&DataKey::VerifierInfo(verifier.clone()))
+        {
+            if !rec.allowed_skills.contains(&skill) {
+                return Err(Error::SkillNotInVerifierScope);
+            }
+        }
 
         let mut agent = Self::get_agent(&env, agent_id)?;
         if !agent.skills.contains(&skill) {
@@ -1043,6 +1107,17 @@ impl AiAgentMarketplace {
         // #250: validate required skills against the canonical taxonomy.
         Self::validate_skills(&env, &config, &required_skills)?;
 
+        // #244: enforce per-client open-job cap and ledger-window rate limit.
+        let open_jobs: u32 = env.storage().instance().get(&DataKey::ClientOpenJobs(client.clone())).unwrap_or(0);
+        if config.max_open_jobs_per_client > 0 && open_jobs >= config.max_open_jobs_per_client {
+            return Err(Error::MaxOpenJobsReached);
+        }
+        let win = if config.job_rate_window_ledgers > 0 { (env.ledger().sequence() as u64) / config.job_rate_window_ledgers } else { 0 };
+        let win_count: u32 = env.storage().instance().get(&DataKey::ClientJobWindow(client.clone(), win)).unwrap_or(0);
+        if config.max_jobs_per_window > 0 && config.job_rate_window_ledgers > 0 && win_count >= config.max_jobs_per_window {
+            return Err(Error::JobRateLimitExceeded);
+        }
+
         if budget < config.min_job_budget {
             return Err(Error::InsufficientBudget);
         }
@@ -1109,6 +1184,12 @@ impl AiAgentMarketplace {
         client_stats.jobs_posted = client_stats.jobs_posted.saturating_add(1);
         env.storage().instance().set(&DataKey::ClientStats(client.clone()), &client_stats);
 
+        // #244: increment client open-job and ledger-window counters.
+        env.storage().instance().set(&DataKey::ClientOpenJobs(client.clone()), &(open_jobs + 1));
+        if config.job_rate_window_ledgers > 0 {
+            env.storage().instance().set(&DataKey::ClientJobWindow(client.clone(), win), &(win_count + 1));
+        }
+
         env.events().publish(
             (symbol_short!("job_post"), job_id, client.clone()),
             (job_id, client, budget, deadline),
@@ -1150,6 +1231,8 @@ impl AiAgentMarketplace {
         let mut stats = Self::get_platform_stats(&env)?;
         stats.open_jobs = stats.open_jobs.saturating_sub(1);
         env.storage().instance().set(&DataKey::PlatformStats, &stats);
+        // #244: decrement client open-job counter on cancel.
+        Self::decr_client_open_jobs(&env, &job.client);
 
         env.events().publish(
             (symbol_short!("job_cancel"), job_id, client.clone()),
@@ -1454,6 +1537,7 @@ impl AiAgentMarketplace {
     ) -> Result<(), Error> {
         client.require_auth();
         Self::ensure_not_paused(&env)?;
+        Self::ensure_not_denylisted(&env, &client)?;
         Self::extend_instance_ttl(&env);
 
         let config = Self::get_config(&env)?;
@@ -1468,6 +1552,7 @@ impl AiAgentMarketplace {
         }
 
         let mut bid = Self::get_bid(&env, bid_id)?;
+        Self::ensure_not_denylisted(&env, &bid.agent)?;
 
         if bid.status != BidStatus::Pending {
             if bid.status == BidStatus::Rejected {
@@ -1505,9 +1590,14 @@ impl AiAgentMarketplace {
             }
         }
 
-        // Calculate platform fee
-        let platform_fee = (bid.amount * config.platform_fee_bps as i128) / 10000;
-        let escrow_amount = bid.amount + platform_fee;
+        // Calculate platform fee (#57: overflow-safe).
+        let platform_fee = bid
+            .amount
+            .checked_mul(config.platform_fee_bps as i128)
+            .ok_or(Error::InvalidBudget)?
+            .checked_div(10000)
+            .ok_or(Error::InvalidBudget)?;
+        let escrow_amount = bid.amount.checked_add(platform_fee).ok_or(Error::InvalidBudget)?;
 
         // Enforce the total locked escrow cap before moving any funds.
         if config.total_locked_escrow + escrow_amount > config.max_total_escrow {
@@ -1577,10 +1667,13 @@ impl AiAgentMarketplace {
 
         Self::incr_active_jobs(&env, &bid.agent);
 
-        // Update stats
+        // Update stats (#57: overflow-safe accumulation).
         let mut stats = Self::get_platform_stats(&env)?;
-        stats.total_volume += bid.amount;
-        stats.total_fees_collected += platform_fee;
+        stats.total_volume = stats.total_volume.checked_add(bid.amount).unwrap_or(i128::MAX);
+        stats.total_fees_collected = stats
+            .total_fees_collected
+            .checked_add(platform_fee)
+            .unwrap_or(i128::MAX);
         stats.open_jobs = stats.open_jobs.saturating_sub(1);
         env.storage().instance().set(&DataKey::PlatformStats, &stats);
 
@@ -2963,6 +3056,8 @@ impl AiAgentMarketplace {
         // ----- Effects: write all state before any external call -----
         job.status = JobStatus::Expired;
         env.storage().instance().set(&DataKey::Job(job_id), &job);
+        // #244: decrement client open-job counter when an open job expires.
+        Self::decr_client_open_jobs(&env, &job.client);
 
         if let Some(ref mut e) = escrow {
             if e.status == EscrowStatus::Funded {
@@ -3766,6 +3861,118 @@ impl AiAgentMarketplace {
         (volume, fees)
     }
 
+    // #243: Blocklist aliases (storage cap enforced in add_to_denylist; existing escrows remain refundable).
+    pub fn add_to_blocklist(env: Env, admin: Address, address: Address) -> Result<(), Error> {
+        Self::add_to_denylist(env, admin, address)
+    }
+    pub fn remove_from_blocklist(env: Env, admin: Address, address: Address) -> Result<(), Error> {
+        Self::remove_from_denylist(env, admin, address)
+    }
+    pub fn is_blocked(env: Env, address: Address) -> bool {
+        env.storage().instance().get::<DataKey, Map<Address, bool>>(&DataKey::Denylist).and_then(|m| m.get(address)).unwrap_or(false)
+    }
+
+    // #244: Per-client job posting rate limits.
+    pub fn set_client_job_limits(env: Env, admin: Address, max_open_jobs_per_client: u32, max_jobs_per_window: u32, job_rate_window_ledgers: u64) -> Result<(), Error> {
+        admin.require_auth();
+        Self::extend_instance_ttl(&env);
+        let mut config = Self::get_config(&env)?;
+        if config.admin != admin { return Err(Error::Unauthorized); }
+        config.max_open_jobs_per_client = max_open_jobs_per_client;
+        config.max_jobs_per_window = max_jobs_per_window;
+        config.job_rate_window_ledgers = if job_rate_window_ledgers == 0 { DEFAULT_JOB_RATE_WINDOW_LEDGERS } else { job_rate_window_ledgers };
+        env.storage().instance().set(&DataKey::Config, &config);
+        env.events().publish((symbol_short!("jlmt_set"), admin), (max_open_jobs_per_client, max_jobs_per_window, config.job_rate_window_ledgers));
+        Ok(())
+    }
+    pub fn get_client_open_jobs(env: Env, client: Address) -> u32 {
+        env.storage().instance().get(&DataKey::ClientOpenJobs(client)).unwrap_or(0)
+    }
+
+    // #247: On-chain portfolio entries.
+    pub fn add_portfolio_item(env: Env, agent: Address, job_id: u64) -> Result<(), Error> {
+        agent.require_auth();
+        Self::ensure_not_paused(&env)?;
+        Self::extend_instance_ttl(&env);
+        let job = Self::get_job(&env, job_id)?;
+        let escrow_id: u64 = env.storage().instance().get(&DataKey::EscrowByJob(job_id)).ok_or(Error::JobNotCompletedByAgent)?;
+        let escrow = Self::get_escrow(&env, escrow_id)?;
+        if job.assigned_agent != Some(agent.clone()) || job.status != JobStatus::Completed || escrow.status != EscrowStatus::Released {
+            return Err(Error::JobNotCompletedByAgent);
+        }
+        if env.storage().instance().get::<DataKey, bool>(&DataKey::PortfolioHidden(job_id)).unwrap_or(false) {
+            return Err(Error::PortfolioVetoed);
+        }
+        let mut items: Vec<u64> = env.storage().instance().get(&DataKey::PortfolioByAgent(agent.clone())).unwrap_or(Vec::new(&env));
+        if items.contains(&job_id) { return Err(Error::PortfolioItemExists); }
+        if items.len() >= MAX_PORTFOLIO_ITEMS { return Err(Error::PortfolioFull); }
+        items.push_back(job_id);
+        env.storage().instance().set(&DataKey::PortfolioByAgent(agent.clone()), &items);
+        env.events().publish((symbol_short!("port_add"), job_id, agent.clone()), (job_id, agent));
+        Ok(())
+    }
+    pub fn approve_deliverable_with_veto(env: Env, client: Address, job_id: u64, veto_portfolio: bool) -> Result<(), Error> {
+        client.require_auth();
+        if Self::get_job(&env, job_id)?.client != client { return Err(Error::Unauthorized); }
+        if veto_portfolio {
+            env.storage().instance().set(&DataKey::PortfolioHidden(job_id), &true);
+            env.events().publish((symbol_short!("port_veto"), job_id, client.clone()), (job_id, client.clone()));
+        }
+        Self::approve_deliverable(env, client, job_id)
+    }
+    pub fn get_portfolio(env: Env, agent: Address, offset: u64, limit: u64) -> Vec<u64> {
+        let all: Vec<u64> = env.storage().instance().get(&DataKey::PortfolioByAgent(agent)).unwrap_or(Vec::new(&env));
+        Self::paginate(&env, &all, offset, limit.min(MAX_PORTFOLIO_ITEMS as u64))
+    }
+
+    // #248: Verifier registry with metadata.
+    pub fn register_verifier(env: Env, admin: Address, verifier: Address, name: String, uri: String, allowed_skills: Vec<String>) -> Result<(), Error> {
+        admin.require_auth();
+        Self::extend_instance_ttl(&env);
+        let mut config = Self::get_config(&env)?;
+        if config.admin != admin { return Err(Error::Unauthorized); }
+        if env.storage().instance().has(&DataKey::VerifierInfo(verifier.clone())) { return Err(Error::VerifierAlreadyRegistered); }
+        let rec = VerifierRecord { verifier: verifier.clone(), name, uri, allowed_skills, updated_at: env.ledger().timestamp() };
+        env.storage().instance().set(&DataKey::VerifierInfo(verifier.clone()), &rec);
+        let mut list: Vec<Address> = env.storage().instance().get(&DataKey::VerifierList).unwrap_or(Vec::new(&env));
+        if !list.contains(&verifier) {
+            list.push_back(verifier.clone());
+            env.storage().instance().set(&DataKey::VerifierList, &list);
+        }
+        if !config.skill_verifiers.contains(&verifier) {
+            config.skill_verifiers.push_back(verifier.clone());
+            env.storage().instance().set(&DataKey::Config, &config);
+        }
+        env.events().publish((symbol_short!("ver_reg"), verifier.clone()), (verifier,));
+        Ok(())
+    }
+    pub fn update_verifier(env: Env, admin: Address, verifier: Address, name: Option<String>, uri: Option<String>, allowed_skills: Option<Vec<String>>) -> Result<(), Error> {
+        admin.require_auth();
+        Self::extend_instance_ttl(&env);
+        if Self::get_config(&env)?.admin != admin { return Err(Error::Unauthorized); }
+        let mut rec: VerifierRecord = env.storage().instance().get(&DataKey::VerifierInfo(verifier.clone())).ok_or(Error::VerifierNotFound)?;
+        if let Some(n) = name { rec.name = n; }
+        if let Some(u) = uri { rec.uri = u; }
+        if let Some(s) = allowed_skills { rec.allowed_skills = s; }
+        rec.updated_at = env.ledger().timestamp();
+        env.storage().instance().set(&DataKey::VerifierInfo(verifier.clone()), &rec);
+        env.events().publish((symbol_short!("ver_upd"), verifier.clone()), (verifier,));
+        Ok(())
+    }
+    pub fn get_verifier_registry(env: Env) -> Vec<VerifierRecord> {
+        let list: Vec<Address> = env.storage().instance().get(&DataKey::VerifierList).unwrap_or(Vec::new(&env));
+        let mut out = Vec::new(&env);
+        for addr in list.iter() {
+            if let Some(rec) = env.storage().instance().get::<DataKey, VerifierRecord>(&DataKey::VerifierInfo(addr.clone())) {
+                out.push_back(rec);
+            }
+        }
+        out
+    }
+    pub fn get_verifier_record(env: Env, verifier: Address) -> Result<VerifierRecord, Error> {
+        env.storage().instance().get(&DataKey::VerifierInfo(verifier)).ok_or(Error::VerifierNotFound)
+    }
+
     // ========== Helper Functions ==========
 }
 
@@ -3811,7 +4018,7 @@ impl AiAgentMarketplace {
         env.storage().instance().has(&DataKey::Config)
     }
 
-    /// #103 / #104: Validate every `Config` field.
+    /// #103 / #104 / #56: Validate every `Config` field.
     ///
     /// Rules:
     /// - `min_job_budget` must be strictly positive (`> 0`), otherwise
@@ -3820,7 +4027,9 @@ impl AiAgentMarketplace {
     ///   `escrow_expiry_days` must be strictly positive (`> 0`); a zero
     ///   deadline cap would make `post_job` always fail.
     /// - `platform_fee_bps` and `platform_fee_bps_dispute` must be within
-    ///   `0..=10000` basis points (0% to 100%).
+    ///   `0..=MAX_FEE_BPS` (0% to 10%).  `MAX_FEE_BPS` is well below the
+    ///   10000 basis-point ceiling so a compromised admin cannot set a
+    ///   punitive 100% fee; values above it (including > 10000) are rejected.
     /// - `min_agent_reputation_to_bid` must be within `0..=100` because
     ///   reputation is stored as a 0-100 score (rating * 20).
     ///
@@ -3838,10 +4047,10 @@ impl AiAgentMarketplace {
         if config.escrow_expiry_days == 0 {
             return Err(Error::InvalidConfig);
         }
-        if config.platform_fee_bps > MAX_PLATFORM_FEE_BPS {
+        if config.platform_fee_bps > MAX_FEE_BPS {
             return Err(Error::InvalidConfig);
         }
-        if config.platform_fee_bps_dispute > 10000 {
+        if config.platform_fee_bps_dispute > MAX_FEE_BPS {
             return Err(Error::InvalidConfig);
         }
         if config.min_agent_reputation_to_bid > 100 {
@@ -3956,6 +4165,14 @@ impl AiAgentMarketplace {
         );
     }
 
+    /// #244: Decrement a client's open-job counter (saturating at 0).
+    fn decr_client_open_jobs(env: &Env, client: &Address) {
+        let count: u32 = env.storage().instance()
+            .get(&DataKey::ClientOpenJobs(client.clone()))
+            .unwrap_or(0);
+        env.storage().instance().set(&DataKey::ClientOpenJobs(client.clone()), &count.saturating_sub(1));
+    }
+
     fn finalize_job_payout(
         env: &Env,
         job_id: u64,
@@ -3966,6 +4183,8 @@ impl AiAgentMarketplace {
         let now = env.ledger().timestamp();
 
         Self::decr_active_jobs(env, agent_owner);
+        // #244: decrement client open-job counter on completion.
+        Self::decr_client_open_jobs(env, &job.client);
 
         // Update agent stats.
         let agent_id: u64 = env.storage().instance()
@@ -3973,7 +4192,8 @@ impl AiAgentMarketplace {
             .ok_or(Error::AgentNotFound)?;
         let mut agent = Self::get_agent(env, agent_id)?;
         agent.total_jobs_completed = agent.total_jobs_completed.saturating_add(1);
-        agent.total_earnings += agent_amount;
+        // #57: overflow-safe earnings accumulation.
+        agent.total_earnings = agent.total_earnings.checked_add(agent_amount).unwrap_or(i128::MAX);
         agent.lifetime_earnings = agent.lifetime_earnings.saturating_add(agent_amount);
         env.storage().instance().set(&DataKey::Agent(agent_id), &agent);
 
@@ -3990,10 +4210,22 @@ impl AiAgentMarketplace {
         env.storage().instance().set(&DataKey::Job(job_id), job);
 
         // Update platform stats (average completion time).
+        // #58: the average is computed over completed jobs only, so posting
+        // unrelated jobs no longer dilutes it.  #57: arithmetic is checked.
         let mut stats = Self::get_platform_stats(env)?;
         let elapsed = now.saturating_sub(job.created_at);
-        stats.avg_job_completion_time =
-            (stats.avg_job_completion_time * stats.total_jobs + elapsed) / (stats.total_jobs + 1);
+        let completed_before = stats.total_jobs_completed;
+        stats.total_jobs_completed = completed_before.saturating_add(1);
+        if completed_before == 0 {
+            stats.avg_job_completion_time = elapsed;
+        } else {
+            let weighted = stats
+                .avg_job_completion_time
+                .checked_mul(completed_before)
+                .and_then(|v| v.checked_add(elapsed))
+                .and_then(|v| v.checked_div(completed_before.saturating_add(1)));
+            stats.avg_job_completion_time = weighted.unwrap_or(stats.avg_job_completion_time);
+        }
         env.storage().instance().set(&DataKey::PlatformStats, &stats);
 
         // #252: record per-token volume (fee-exclusive payout to agent).
@@ -4002,7 +4234,11 @@ impl AiAgentMarketplace {
 
         // Release the locked-escrow accounting now that funds have left.
         let mut config = Self::get_config(env)?;
-        config.total_locked_escrow = (config.total_locked_escrow - job.escrow_amount).max(0);
+        config.total_locked_escrow = config
+            .total_locked_escrow
+            .checked_sub(job.escrow_amount)
+            .unwrap_or(0)
+            .max(0);
         env.storage().instance().set(&DataKey::Config, &config);
 
         Self::extend_instance_ttl(env);
@@ -4405,3 +4641,12 @@ mod stress_test;
 
 #[cfg(test)]
 mod failure_atomicity_test;
+
+#[cfg(test)]
+mod dispute_lifecycle_test;
+
+#[cfg(test)]
+mod admin_config_test;
+
+#[cfg(test)]
+mod invariant_test;
