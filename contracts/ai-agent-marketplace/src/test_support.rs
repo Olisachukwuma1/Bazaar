@@ -18,6 +18,10 @@ pub const DEFAULT_PLATFORM_FEE_BPS_DISPUTE: u32 = 200;
 pub const DEFAULT_ESCROW_EXPIRY_DAYS: u32 = 30;
 pub const DEFAULT_REQUIRE_SKILL_VERIFICATION: bool = false;
 pub const DEFAULT_REQUIRE_CANONICAL_SKILLS: bool = false;
+pub const DEFAULT_BOND_REQUIRED_ABOVE: i128 = i128::MAX;
+pub const DEFAULT_BOND_COOLDOWN_SECONDS: u64 = 86_400;
+pub const DEFAULT_SLASH_RATIO_BPS: u32 = 5_000;
+pub const DEFAULT_RESOLVER_STAKE: i128 = 0;
 
 /// Creates a fresh Stellar asset contract (USDC stand-in) and returns its address.
 pub fn token(e: &Env) -> Address {
@@ -66,9 +70,86 @@ pub fn init_client(e: &Env, admin: &Address, usdc: &Address) -> AiAgentMarketpla
             &Vec::new(e),
             &DEFAULT_REQUIRE_SKILL_VERIFICATION,
             &DEFAULT_REQUIRE_CANONICAL_SKILLS,
+            &DEFAULT_BOND_REQUIRED_ABOVE,
+            &DEFAULT_BOND_COOLDOWN_SECONDS,
+            &DEFAULT_SLASH_RATIO_BPS,
+            &DEFAULT_RESOLVER_STAKE,
         )
         .expect("initialize");
     client
+}
+
+/// Deposits `amount` of `usdc` as a bond for `agent`.
+pub fn deposit_bond(
+    e: &Env,
+    client: &AiAgentMarketplaceClient<'_>,
+    agent: &Address,
+    usdc: &Address,
+    amount: i128,
+) {
+    mint(e, usdc, agent, amount);
+    client
+        .deposit_bond(agent, &amount)
+        .expect("deposit_bond");
+}
+
+/// Requests withdrawal of `agent`'s bond.
+pub fn withdraw_bond(
+    client: &AiAgentMarketplaceClient<'_>,
+    agent: &Address,
+) -> i128 {
+    client.withdraw_bond(agent).expect("withdraw_bond")
+}
+
+/// Reads the bond currently held for `agent`.
+pub fn agent_bond(client: &AiAgentMarketplaceClient<'_>, agent: &Address) -> i128 {
+    client.get_agent_bond(agent)
+}
+
+/// Adds `resolver` as a dispute resolver with the given stake as admin.
+pub fn add_resolver(
+    e: &Env,
+    client: &AiAgentMarketplaceClient<'_>,
+    admin: &Address,
+    resolver: &Address,
+    usdc: &Address,
+    stake: i128,
+) {
+    if stake > 0 {
+        mint(e, usdc, resolver, stake);
+    }
+    client
+        .add_resolver(admin, resolver, &stake)
+        .expect("add_resolver");
+}
+
+/// Removes `resolver` as admin, recording `reason`.
+pub fn remove_resolver(
+    e: &Env,
+    client: &AiAgentMarketplaceClient<'_>,
+    admin: &Address,
+    resolver: &Address,
+    reason: &str,
+) {
+    client
+        .remove_resolver(admin, resolver, &String::from_str(e, reason))
+        .expect("remove_resolver");
+}
+
+/// Reads the stake held for `resolver`.
+pub fn resolver_stake(client: &AiAgentMarketplaceClient<'_>, resolver: &Address) -> i128 {
+    client.get_resolver_stake(resolver)
+}
+
+/// Returns the number of open jobs indexed under `skill`.
+pub fn open_jobs_by_skill_len(
+    e: &Env,
+    client: &AiAgentMarketplaceClient<'_>,
+    skill: &str,
+) -> u32 {
+    client
+        .get_open_jobs_by_skill(&String::from_str(e, skill), &0, &100)
+        .len()
 }
 
 /// Demotes `verifier` as admin, so attestations they signed stop counting for bid gating.
@@ -219,6 +300,15 @@ pub struct StateSnapshot {
     pub claimables: Vec<(Address, i128)>,
     pub denylist: Vec<Address>,
     pub paused: bool,
+    pub bonds: Vec<(Address, i128)>,
+    pub resolver_stakes: Vec<(Address, i128)>,
+}
+>>>>>>> SEARCH
+=======
+    pub denylist: Vec<Address>,
+    pub paused: bool,
+    pub bonds: Vec<(Address, i128)>,
+    pub resolver_stakes: Vec<(Address, i128)>,
 }
 
 /// Captures all relevant getters into a comparable snapshot.
@@ -291,6 +381,20 @@ pub fn snapshot_state(
         }
     }
 
+    let mut bonds = Vec::new(e);
+    for agent in agents {
+        if let Ok(amount) = client.try_get_agent_bond(agent) {
+            bonds.push_back((agent.clone(), amount));
+        }
+    }
+
+    let mut resolver_stakes = Vec::new(e);
+    for addr in clients.iter().chain(agents.iter()) {
+        if let Ok(stake) = client.try_get_resolver_stake(addr) {
+            resolver_stakes.push_back((addr.clone(), stake));
+        }
+    }
+
     StateSnapshot {
         config: client.get_config(),
         job_counter: client.get_job_counter(),
@@ -304,6 +408,8 @@ pub fn snapshot_state(
         claimables,
         denylist,
         paused: client.is_paused(),
+        bonds,
+        resolver_stakes,
     }
 }
 
