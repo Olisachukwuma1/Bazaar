@@ -71,6 +71,42 @@ pub struct Job {
     pub dispute_raised: bool,
     /// #138: Number of client revision rounds on this job.
     pub revision_count: u32,
+    /// #231: Payment token chosen by the client at `post_job` time.  Must be
+    /// present in the admin-managed allowlist when the job is posted; once
+    /// recorded here it is used for every escrow, fee and refund path so that
+    /// removing a token from the allowlist never strands existing escrows.
+    pub token: Address,
+    /// #232: Optional milestone schedule.  When non-empty the job is paid out
+    /// in stages; each milestone is released independently on approval.
+    pub milestones: Vec<Milestone>,
+    /// #232: Total amount already released across all milestones.
+    pub released_amount: i128,
+}
+
+/// #232: A single stage of a milestone-based job.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Milestone {
+    /// Amount escrowed for this milestone (in the job's payment token).
+    pub amount: i128,
+    /// Current lifecycle state of this milestone.
+    pub status: MilestoneStatus,
+    /// Deliverable hash submitted for this milestone, if any.
+    pub deliverable_hash: Option<BytesN<32>>,
+    /// Off-chain pointer for the milestone deliverable, if any.
+    pub deliverable_uri: Option<String>,
+    /// Ledger timestamp when this milestone was released.
+    pub released_at: Option<u64>,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MilestoneStatus {
+    Pending,
+    Submitted,
+    Released,
+    Disputed,
+    Refunded,
 }
 
 #[contracttype]
@@ -283,6 +319,8 @@ pub struct Config {
     /// #250: When `true`, agents and jobs may only use skills present in the
     /// admin-managed canonical taxonomy.
     pub require_canonical_skills: bool,
+    /// #231: Default payment token used when a job does not specify one.
+    pub default_payment_token: Address,
 }
 
 #[contracttype]
@@ -337,6 +375,10 @@ pub enum DataKey {
     TokenVolume(Address),
     /// #252: Per-token cumulative fees.
     TokenFees(Address),
+    /// #231: Allowlisted payment token (address -> true when allowed).
+    PaymentToken(Address),
+    /// #231: Ordered list of allowlisted payment tokens.
+    PaymentTokens,
 }
 
 #[contracttype]
@@ -2564,6 +2606,90 @@ impl AiAgentMarketplace {
             .unwrap_or(Vec::new(&env))
     }
 
+    /// #231: Admin — add a payment token to the allowlist.
+    ///
+    /// Rejects duplicates.  Removing a token later only blocks new jobs; any
+    /// existing escrow keeps using the token recorded on its job.
+    pub fn add_payment_token(env: Env, admin: Address, token: Address) -> Result<(), Error> {
+        admin.require_auth();
+        Self::extend_instance_ttl(&env);
+
+        let config = Self::get_config(&env)?;
+        if config.admin != admin {
+            return Err(Error::Unauthorized);
+        }
+
+        let already: bool = env.storage().instance()
+            .get(&DataKey::PaymentToken(token.clone()))
+            .unwrap_or(false);
+        if already {
+            return Err(Error::TokenAlreadyAllowed);
+        }
+
+        env.storage().instance().set(&DataKey::PaymentToken(token.clone()), &true);
+        let mut tokens: Vec<Address> = env.storage().instance()
+            .get(&DataKey::PaymentTokens)
+            .unwrap_or(Vec::new(&env));
+        if !tokens.contains(&token) {
+            tokens.push_back(token.clone());
+            env.storage().instance().set(&DataKey::PaymentTokens, &tokens);
+        }
+
+        env.events().publish(
+            (symbol_short!("tok_add"), admin),
+            token,
+        );
+
+        Ok(())
+    }
+
+    /// #231: Admin — remove a payment token from the allowlist.
+    ///
+    /// Existing jobs and escrows that recorded this token continue to settle
+    /// with it; only new `post_job` calls are blocked.
+    pub fn remove_payment_token(env: Env, admin: Address, token: Address) -> Result<(), Error> {
+        admin.require_auth();
+        Self::extend_instance_ttl(&env);
+
+        let config = Self::get_config(&env)?;
+        if config.admin != admin {
+            return Err(Error::Unauthorized);
+        }
+
+        let allowed: bool = env.storage().instance()
+            .get(&DataKey::PaymentToken(token.clone()))
+            .unwrap_or(false);
+        if !allowed {
+            return Err(Error::TokenNotAllowed);
+        }
+
+        env.storage().instance().remove(&DataKey::PaymentToken(token.clone()));
+        let tokens: Vec<Address> = env.storage().instance()
+            .get(&DataKey::PaymentTokens)
+            .unwrap_or(Vec::new(&env));
+        let mut updated: Vec<Address> = Vec::new(&env);
+        for t in tokens.iter() {
+            if t != token {
+                updated.push_back(t);
+            }
+        }
+        env.storage().instance().set(&DataKey::PaymentTokens, &updated);
+
+        env.events().publish(
+            (symbol_short!("tok_rem"), admin),
+            token,
+        );
+
+        Ok(())
+    }
+
+    /// #231: Get the current payment-token allowlist.
+    pub fn get_payment_tokens(env: Env) -> Vec<Address> {
+        env.storage().instance()
+            .get(&DataKey::PaymentTokens)
+            .unwrap_or(Vec::new(&env))
+    }
+
     /// #253: Permissionless, idempotent expiry sweep for open jobs.
     ///
     /// Anyone may call this after `job.deadline` for a job that is still
@@ -3541,6 +3667,68 @@ impl AiAgentMarketplace {
         }
     }
 
+    /// #231: Transfer `amount` of `token` to `recipient`, or record a
+    /// claimable balance when the recipient cannot receive that token yet.
+    /// Used by all paths that operate on a job's recorded payment token.
+    fn payout_or_claim_token(
+        env: &Env,
+        job_id: u64,
+        token: &Address,
+        recipient: &Address,
+        amount: i128,
+    ) {
+        if amount <= 0 {
+            return;
+        }
+        if Self::is_payable(env, token, recipient) {
+            let client = TokenClient::new(env, token);
+            client.transfer(&env.current_contract_address(), recipient, &amount);
+        } else {
+            Self::record_claimable(env, job_id, recipient, amount, token);
+        }
+    }
+
+    /// #231: Returns `true` when `token` is present in the payment-token
+    /// allowlist.  The configured `usdc_token` is always implicitly allowed so
+    /// that deployments predating the allowlist keep working.
+    fn is_payment_token_allowed(env: &Env, token: &Address) -> bool {
+        if let Ok(config) = Self::get_config(env) {
+            if &config.usdc_token == token || &config.default_payment_token == token {
+                return true;
+            }
+        }
+        env.storage().instance()
+            .get(&DataKey::PaymentToken(token.clone()))
+            .unwrap_or(false)
+    }
+
+    /// #231: Validate that a job's payment token is allowlisted.
+    fn validate_payment_token(env: &Env, token: &Address) -> Result<(), Error> {
+        if Self::is_payment_token_allowed(env, token) {
+            Ok(())
+        } else {
+            Err(Error::InvalidToken)
+        }
+    }
+
+    /// #232: Validate a milestone schedule against the job budget.
+    fn validate_milestones(milestones: &Vec<Milestone>, budget: i128) -> Result<(), Error> {
+        if milestones.is_empty() {
+            return Ok(());
+        }
+        let mut sum: i128 = 0;
+        for m in milestones.iter() {
+            if m.amount <= 0 {
+                return Err(Error::InvalidMilestone);
+            }
+            sum = sum.checked_add(m.amount).ok_or(Error::InvalidMilestone)?;
+        }
+        if sum != budget {
+            return Err(Error::InvalidMilestone);
+        }
+        Ok(())
+    }
+
     /// #117: Shared finalization for a job whose escrow is being paid out to
     /// the agent (either via `approve_deliverable` or a dispute resolved in
     /// the agent's favour / split).  Credits the agent's earnings and completed
@@ -3721,6 +3909,60 @@ impl AiAgentMarketplace {
             stats.fees_by_token.set(token.clone(), new_fees);
             env.storage().instance().set(&DataKey::PlatformStats, &stats);
         }
+    }
+
+    /// #232: Release a single milestone, charging the platform fee
+    /// proportionally on the released amount.  Returns the agent payout after
+    /// fees.  Callers must have validated the milestone index and state.
+    fn release_milestone(
+        env: &Env,
+        config: &Config,
+        job: &mut Job,
+        escrow: &mut Escrow,
+        index: u32,
+    ) -> Result<i128, Error> {
+        let mut milestones = job.milestones.clone();
+        let mut milestone = milestones.get(index).ok_or(Error::InvalidMilestone)?;
+        if milestone.status != MilestoneStatus::Submitted {
+            return Err(Error::MilestoneNotSubmitted);
+        }
+
+        let fee = (milestone.amount * config.platform_fee_bps as i128) / 10000;
+        let payout = milestone.amount - fee;
+
+        milestone.status = MilestoneStatus::Released;
+        milestone.released_at = Some(env.ledger().timestamp());
+        milestones.set(index, milestone.clone());
+        job.milestones = milestones;
+        job.released_amount = job.released_amount.saturating_add(milestone.amount);
+
+        // Keep the escrow record consistent with the remaining balance.
+        escrow.amount = (escrow.amount - milestone.amount).max(0);
+        if job.released_amount >= job.budget {
+            escrow.status = EscrowStatus::Released;
+            escrow.released_at = Some(env.ledger().timestamp());
+        }
+        env.storage().instance().set(&DataKey::Escrow(escrow.job_id), escrow);
+
+        // Interactions: fee then payout, both in the job's token.
+        let token_client = TokenClient::new(env, &job.token);
+        if fee > 0 {
+            token_client.transfer(
+                &env.current_contract_address(),
+                &config.treasury,
+                &fee,
+            );
+        }
+        Self::payout_or_claim_token(env, job.id, &job.token, &escrow.agent, payout);
+
+        Self::record_token_volume(env, &job.token, payout, fee);
+
+        env.events().publish(
+            (symbol_short!("ms_rel"), job.id, index),
+            (job.id, index, payout, fee),
+        );
+
+        Ok(payout)
     }
 
     fn ensure_not_denylisted(env: &Env, address: &Address) -> Result<(), Error> {
@@ -3907,3 +4149,9 @@ mod stress_test;
 
 #[cfg(test)]
 mod failure_atomicity_test;
+
+#[cfg(test)]
+mod payment_token_test;
+
+#[cfg(test)]
+mod milestone_test;

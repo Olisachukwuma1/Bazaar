@@ -371,3 +371,213 @@ pub fn assert_solvency(
         actual, expected
     );
 }
+
+/// A single entry in the event schema table.
+///
+/// `name` is the human-readable event name used in docs, `topic` is the
+/// symbol emitted as the first topic, and `payload` is the tuple type
+/// signature of the event data (as rendered by `soroban_sdk::Val`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EventSchema {
+    pub name: &'static str,
+    pub topic: &'static str,
+    pub payload: &'static str,
+}
+
+/// Single source of truth for every event emitted by the contract.
+///
+/// Golden tests in `test.rs` assert that each emitted event matches its entry
+/// here, and `docs/events.md` is generated from this same table.
+pub const EVENT_SCHEMA: &[EventSchema] = &[
+    EventSchema {
+        name: "Initialized",
+        topic: "init",
+        payload: "(admin: Address, usdc: Address, platform_fee_bps: u32)",
+    },
+    EventSchema {
+        name: "ConfigUpdated",
+        topic: "config",
+        payload: "(admin: Address, platform_fee_bps: u32, min_job_budget: i128)",
+    },
+    EventSchema {
+        name: "Paused",
+        topic: "paused",
+        payload: "(admin: Address, paused: bool)",
+    },
+    EventSchema {
+        name: "AgentRegistered",
+        topic: "agent_reg",
+        payload: "(agent: Address, name: String, skills: Vec<String>)",
+    },
+    EventSchema {
+        name: "AgentUpdated",
+        topic: "agent_upd",
+        payload: "(agent: Address, name: String, skills: Vec<String>)",
+    },
+    EventSchema {
+        name: "JobPosted",
+        topic: "job_post",
+        payload: "(job_id: u64, client: Address, budget: i128)",
+    },
+    EventSchema {
+        name: "JobCancelled",
+        topic: "job_cancel",
+        payload: "(job_id: u64, client: Address)",
+    },
+    EventSchema {
+        name: "BidPlaced",
+        topic: "bid_place",
+        payload: "(bid_id: u64, job_id: u64, agent: Address, amount: i128)",
+    },
+    EventSchema {
+        name: "BidWithdrawn",
+        topic: "bid_withdraw",
+        payload: "(bid_id: u64, job_id: u64, agent: Address)",
+    },
+    EventSchema {
+        name: "BidAccepted",
+        topic: "bid_accept",
+        payload: "(job_id: u64, bid_id: u64, agent: Address, amount: i128)",
+    },
+    EventSchema {
+        name: "WorkSubmitted",
+        topic: "work_submit",
+        payload: "(job_id: u64, agent: Address, deliverable: String)",
+    },
+    EventSchema {
+        name: "WorkApproved",
+        topic: "work_approve",
+        payload: "(job_id: u64, client: Address, agent: Address, amount: i128)",
+    },
+    EventSchema {
+        name: "DisputeOpened",
+        topic: "dispute_open",
+        payload: "(job_id: u64, opener: Address, reason: String)",
+    },
+    EventSchema {
+        name: "DisputeResolved",
+        topic: "dispute_res",
+        payload: "(job_id: u64, resolver: Address, agent_amount: i128, client_amount: i128)",
+    },
+    EventSchema {
+        name: "ReviewSubmitted",
+        topic: "review",
+        payload: "(job_id: u64, reviewer: Address, reviewee: Address, rating: u32)",
+    },
+    EventSchema {
+        name: "EscrowReleased",
+        topic: "escrow_rel",
+        payload: "(job_id: u64, agent: Address, amount: i128, fee: i128)",
+    },
+    EventSchema {
+        name: "EscrowRefunded",
+        topic: "escrow_ref",
+        payload: "(job_id: u64, client: Address, amount: i128)",
+    },
+    EventSchema {
+        name: "Claimed",
+        topic: "claim",
+        payload: "(recipient: Address, amount: i128)",
+    },
+    EventSchema {
+        name: "VerifierAttested",
+        topic: "attest",
+        payload: "(verifier: Address, agent: Address, skill: String)",
+    },
+    EventSchema {
+        name: "VerifierRevoked",
+        topic: "revoke",
+        payload: "(verifier: Address, agent: Address, skill: String)",
+    },
+    EventSchema {
+        name: "VerifierDemoted",
+        topic: "demote",
+        payload: "(admin: Address, verifier: Address)",
+    },
+    EventSchema {
+        name: "SkillAdded",
+        topic: "skill_add",
+        payload: "(admin: Address, skill: String, aliases: Vec<String>)",
+    },
+    EventSchema {
+        name: "SkillRemoved",
+        topic: "skill_rm",
+        payload: "(admin: Address, skill: String)",
+    },
+    EventSchema {
+        name: "AddressDenied",
+        topic: "deny",
+        payload: "(admin: Address, addr: Address)",
+    },
+    EventSchema {
+        name: "AddressAllowed",
+        topic: "allow",
+        payload: "(admin: Address, addr: Address)",
+    },
+];
+
+/// Looks up the schema entry for an event topic symbol.
+pub fn event_schema_for_topic(topic: &str) -> Option<&'static EventSchema> {
+    EVENT_SCHEMA.iter().find(|entry| entry.topic == topic)
+}
+
+/// Looks up the schema entry for an event name.
+pub fn event_schema_for_name(name: &str) -> Option<&'static EventSchema> {
+    EVENT_SCHEMA.iter().find(|entry| entry.name == name)
+}
+
+/// Asserts that a captured event's topics and payload shape match the schema
+/// table entry for `expected_topic`.
+///
+/// `topics` is the full topic list of the captured event (the first entry is
+/// expected to be the event symbol), and `payload_arity` is the number of
+/// elements in the event data tuple.
+pub fn assert_event_schema(
+    expected_topic: &str,
+    topics: &[soroban_sdk::Val],
+    payload_arity: usize,
+) {
+    let entry = event_schema_for_topic(expected_topic)
+        .unwrap_or_else(|| panic!("event topic `{}` missing from EVENT_SCHEMA", expected_topic));
+
+    assert!(
+        !topics.is_empty(),
+        "event `{}` emitted with no topics",
+        entry.name
+    );
+
+    let first = soroban_sdk::Symbol::try_from_val(&topics[0], &())
+        .ok()
+        .map(|s| s.to_string());
+    assert_eq!(
+        first.as_deref(),
+        Some(entry.topic),
+        "event `{}` first topic mismatch",
+        entry.name
+    );
+
+    let expected_arity = entry.payload.matches(',').count() + 1;
+    assert_eq!(
+        payload_arity, expected_arity,
+        "event `{}` payload arity mismatch: expected {} ({}), got {}",
+        entry.name, expected_arity, entry.payload, payload_arity
+    );
+}
+
+/// Renders the event schema table as Markdown, suitable for `docs/events.md`.
+pub fn render_events_markdown() -> String {
+    let mut out = String::new();
+    out.push_str("# Contract Events\n\n");
+    out.push_str("This file is generated from `EVENT_SCHEMA` in ");
+    out.push_str("`contracts/ai-agent-marketplace/src/test_support.rs`.\n");
+    out.push_str("Do not edit by hand; update the table and regenerate.\n\n");
+    out.push_str("| Event | Topic | Payload |\n");
+    out.push_str("| --- | --- | --- |\n");
+    for entry in EVENT_SCHEMA {
+        out.push_str(&format!(
+            "| `{}` | `{}` | `{}` |\n",
+            entry.name, entry.topic, entry.payload
+        ));
+    }
+    out
+}
