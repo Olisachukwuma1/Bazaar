@@ -7037,6 +7037,310 @@ fn test_platform_token_volume_updated_on_refund() {
     assert_eq!(stats.total_volume, 100_000_000);
 }
 
+// ==================== #58: avg_job_completion_time ====================
+
+/// With zero completed jobs the average completion time must be 0 (no
+/// division by zero, no drift from posted-but-uncompleted jobs).
+#[test]
+fn test_avg_job_completion_time_zero_completed_jobs() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    // Posting jobs alone must not move the average.
+    for _ in 0..3 {
+        marketplace.post_job(
+            &client_addr,
+            &String::from_str(&e, "Job"),
+            &String::from_str(&e, "Desc"),
+            &Vec::new(&e),
+            &10_000_000,
+            &14,
+        );
+    }
+
+    let stats = marketplace.get_platform_stats();
+    assert_eq!(stats.total_jobs, 3);
+    assert_eq!(stats.total_jobs_completed, 0);
+    assert_eq!(stats.avg_job_completion_time, 0);
+}
+
+/// After a single completed job the average equals the elapsed time between
+/// job creation and completion.
+#[test]
+fn test_avg_job_completion_time_single_completed_job() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let agent_owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&client_addr, &500_000_000);
+
+    marketplace.register_agent(
+        &agent_owner,
+        &String::from_str(&e, "Agent"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &10_000_000,
+        &String::from_str(&e, "ipfs://test"),
+    );
+
+    let job_id = marketplace.post_job(
+        &client_addr,
+        &String::from_str(&e, "Job"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &100_000_000,
+        &14,
+    );
+    let created_at = marketplace.get_job(&job_id).created_at;
+
+    let bid_id = marketplace.place_bid(
+        &agent_owner,
+        &job_id,
+        &100_000_000,
+        &7,
+        &String::from_str(&e, "Proposal"),
+    );
+    marketplace.accept_bid(&client_addr, &job_id, &bid_id);
+
+    let hash = BytesN::from_array(&e, &[1u8; 32]);
+    marketplace.submit_deliverable(&agent_owner, &job_id, &hash);
+
+    // Advance the ledger by a known amount before approval.
+    let elapsed: u64 = 3_600;
+    e.ledger().with_mut(|li| {
+        li.timestamp += elapsed;
+    });
+
+    marketplace.approve_deliverable(&client_addr, &job_id);
+
+    let stats = marketplace.get_platform_stats();
+    assert_eq!(stats.total_jobs_completed, 1);
+    assert_eq!(stats.avg_job_completion_time, elapsed);
+    let _ = created_at;
+}
+
+/// With N completed jobs the average is the mean of the elapsed times of
+/// completed jobs only; posting unrelated open jobs must not change it.
+#[test]
+fn test_avg_job_completion_time_multiple_completed_jobs() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let agent_owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&client_addr, &1_000_000_000);
+
+    marketplace.register_agent(
+        &agent_owner,
+        &String::from_str(&e, "Agent"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &10_000_000,
+        &String::from_str(&e, "ipfs://test"),
+    );
+
+    let elapsed_times: [u64; 3] = [1_000, 2_000, 3_000];
+
+    for elapsed in elapsed_times.iter() {
+        let job_id = marketplace.post_job(
+            &client_addr,
+            &String::from_str(&e, "Job"),
+            &String::from_str(&e, "Desc"),
+            &Vec::new(&e),
+            &100_000_000,
+            &14,
+        );
+        let bid_id = marketplace.place_bid(
+            &agent_owner,
+            &job_id,
+            &100_000_000,
+            &7,
+            &String::from_str(&e, "Proposal"),
+        );
+        marketplace.accept_bid(&client_addr, &job_id, &bid_id);
+
+        let hash = BytesN::from_array(&e, &[1u8; 32]);
+        marketplace.submit_deliverable(&agent_owner, &job_id, &hash);
+
+        e.ledger().with_mut(|li| {
+            li.timestamp += *elapsed;
+        });
+
+        marketplace.approve_deliverable(&client_addr, &job_id);
+    }
+
+    let stats = marketplace.get_platform_stats();
+    assert_eq!(stats.total_jobs_completed, 3);
+    // Mean of 1_000, 2_000, 3_000 = 2_000
+    assert_eq!(stats.avg_job_completion_time, 2_000);
+
+    // Posting unrelated open jobs must not change the average.
+    for _ in 0..5 {
+        marketplace.post_job(
+            &client_addr,
+            &String::from_str(&e, "Open job"),
+            &String::from_str(&e, "Desc"),
+            &Vec::new(&e),
+            &10_000_000,
+            &14,
+        );
+    }
+
+    let stats_after = marketplace.get_platform_stats();
+    assert_eq!(stats_after.total_jobs, stats.total_jobs + 5);
+    assert_eq!(stats_after.total_jobs_completed, 3);
+    assert_eq!(stats_after.avg_job_completion_time, 2_000);
+}
+
+// ==================== #59: full happy path + fee accounting ====================
+
+/// Walks post_job -> place_bid -> accept_bid -> submit_deliverable ->
+/// approve_deliverable and asserts token balances for client, escrow,
+/// agent and fee recipient plus PlatformStats after each step.
+#[test]
+fn test_full_lifecycle_balances_and_stats() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let agent_owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+    let usdc_client = TokenClient::new(&e, &usdc.address());
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+
+    let contract_id = marketplace.address.clone();
+    let fee_recipient = marketplace.get_config().fee_recipient;
+
+    let budget: i128 = 100_000_000;
+    let bid_amount: i128 = 80_000_000;
+    let expected_fee: i128 = bid_amount * 100 / 10_000; // 1% platform fee
+    let expected_agent_net: i128 = bid_amount - expected_fee;
+
+    admin_token.mint(&client_addr, &budget);
+
+    marketplace.register_agent(
+        &agent_owner,
+        &String::from_str(&e, "Agent"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &10_000_000,
+        &String::from_str(&e, "ipfs://test"),
+    );
+
+    // --- Step 1: post_job ---
+    let job_id = marketplace.post_job(
+        &client_addr,
+        &String::from_str(&e, "Job"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &budget,
+        &14,
+    );
+
+    assert_eq!(usdc_client.balance(&client_addr), budget);
+    assert_eq!(usdc_client.balance(&contract_id), 0);
+    assert_eq!(usdc_client.balance(&agent_owner), 0);
+    assert_eq!(usdc_client.balance(&fee_recipient), 0);
+
+    let stats = marketplace.get_platform_stats();
+    assert_eq!(stats.total_jobs, 1);
+    assert_eq!(stats.total_jobs_completed, 0);
+    assert_eq!(stats.total_volume, 0);
+    assert_eq!(stats.total_fees, 0);
+    assert_eq!(stats.avg_job_completion_time, 0);
+
+    // --- Step 2: place_bid ---
+    let bid_id = marketplace.place_bid(
+        &agent_owner,
+        &job_id,
+        &bid_amount,
+        &7,
+        &String::from_str(&e, "Proposal"),
+    );
+
+    assert_eq!(usdc_client.balance(&client_addr), budget);
+    assert_eq!(usdc_client.balance(&contract_id), 0);
+    assert_eq!(usdc_client.balance(&agent_owner), 0);
+    assert_eq!(usdc_client.balance(&fee_recipient), 0);
+
+    let stats = marketplace.get_platform_stats();
+    assert_eq!(stats.total_jobs, 1);
+    assert_eq!(stats.total_jobs_completed, 0);
+    assert_eq!(stats.total_volume, 0);
+    assert_eq!(stats.total_fees, 0);
+
+    // --- Step 3: accept_bid (funds move into escrow) ---
+    marketplace.accept_bid(&client_addr, &job_id, &bid_id);
+
+    assert_eq!(usdc_client.balance(&client_addr), budget - bid_amount);
+    assert_eq!(usdc_client.balance(&contract_id), bid_amount);
+    assert_eq!(usdc_client.balance(&agent_owner), 0);
+    assert_eq!(usdc_client.balance(&fee_recipient), 0);
+
+    let stats = marketplace.get_platform_stats();
+    assert_eq!(stats.total_jobs, 1);
+    assert_eq!(stats.total_jobs_completed, 0);
+    assert_eq!(stats.total_volume, 0);
+    assert_eq!(stats.total_fees, 0);
+
+    // --- Step 4: submit_deliverable ---
+    let hash = BytesN::from_array(&e, &[1u8; 32]);
+    marketplace.submit_deliverable(&agent_owner, &job_id, &hash);
+
+    assert_eq!(usdc_client.balance(&client_addr), budget - bid_amount);
+    assert_eq!(usdc_client.balance(&contract_id), bid_amount);
+    assert_eq!(usdc_client.balance(&agent_owner), 0);
+    assert_eq!(usdc_client.balance(&fee_recipient), 0);
+
+    let stats = marketplace.get_platform_stats();
+    assert_eq!(stats.total_jobs, 1);
+    assert_eq!(stats.total_jobs_completed, 0);
+    assert_eq!(stats.total_volume, 0);
+    assert_eq!(stats.total_fees, 0);
+
+    // --- Step 5: approve_deliverable (release + fee) ---
+    let elapsed: u64 = 1_800;
+    e.ledger().with_mut(|li| {
+        li.timestamp += elapsed;
+    });
+
+    marketplace.approve_deliverable(&client_addr, &job_id);
+
+    assert_eq!(usdc_client.balance(&client_addr), budget - bid_amount);
+    assert_eq!(usdc_client.balance(&contract_id), 0);
+    assert_eq!(usdc_client.balance(&agent_owner), expected_agent_net);
+    assert_eq!(usdc_client.balance(&fee_recipient), expected_fee);
+
+    let stats = marketplace.get_platform_stats();
+    assert_eq!(stats.total_jobs, 1);
+    assert_eq!(stats.total_jobs_completed, 1);
+    assert_eq!(stats.total_volume, bid_amount);
+    assert_eq!(stats.total_fees, expected_fee);
+    assert_eq!(stats.avg_job_completion_time, elapsed);
+
+    // Job is completed.
+    let job = marketplace.get_job(&job_id);
+    assert_eq!(job.status, JobStatus::Completed);
+}
+
 For `resolve_dispute` while paused - need to set up dispute, then pause, then resolve.
 
 For `reclaim_expired_escrow` while paused - need to set up escrow, advance time, pause, then reclaim.
