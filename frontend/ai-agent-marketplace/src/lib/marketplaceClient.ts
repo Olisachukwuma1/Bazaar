@@ -57,11 +57,14 @@ export type SendFn = (
 // ── argument builders ────────────────────────────────────────────────────────
 const u64 = (n: number | bigint): xdr.ScVal =>
   nativeToScVal(BigInt(n), { type: 'u64' });
+const u32 = (n: number): xdr.ScVal =>
+  nativeToScVal(n, { type: 'u32' });
 const i128 = (n: number | bigint | string): xdr.ScVal =>
   nativeToScVal(BigInt(n), { type: 'i128' });
 const addr = (a: string): xdr.ScVal => nativeToScVal(a, { type: 'address' });
 const str = (s: string): xdr.ScVal => nativeToScVal(s, { type: 'string' });
 const strVec = (arr: string[]): xdr.ScVal => nativeToScVal(arr, { type: 'vec<string>' });
+const addrVec = (arr: string[]): xdr.ScVal => nativeToScVal(arr, { type: 'vec' });
 const bytes32 = (b: Uint8Array): xdr.ScVal => nativeToScVal(b, { type: 'bytes' });
 
 // ── low-level decoding helpers ───────────────────────────────────────────────
@@ -498,6 +501,11 @@ export function formatTokenAmount(
 }
 
 // ── client ─────────────────────────────────────────────────────────────────────
+export interface MarketplaceConfig {
+  minJobBudget: number;
+  maxJobBudget: number;
+}
+
 export class MarketplaceClient {
   constructor(
     private invokeContract: InvokeFn,
@@ -555,6 +563,8 @@ export class MarketplaceClient {
       strVec(params.requiredSkills),
       i128(params.budget),
       u64(params.deadlineDays),
+      addrVec([]),
+      u32(0),
     );
     return toNum(unwrapResult(raw));
   }
@@ -709,6 +719,14 @@ export class MarketplaceClient {
   }
 
   // ── single-record getters (Result<T, Error>) ──────────────────────────────
+  async getConfig(): Promise<MarketplaceConfig> {
+    const raw = unwrapResult(await this.call('get_config'));
+    return {
+      minJobBudget: toNum(raw.min_job_budget),
+      maxJobBudget: toNum(raw.max_job_budget),
+    };
+  }
+
   async getAgent(agentId: number): Promise<Agent> {
     return mapAgent(unwrapResult(await this.call('get_agent', u64(agentId))));
   }
