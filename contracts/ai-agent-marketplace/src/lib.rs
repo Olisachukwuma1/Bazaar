@@ -449,6 +449,10 @@ pub const DEFAULT_RESOLUTION_DEADLINE_DAYS: u64 = 14;
 /// resolver times out (remainder refunded to the client).
 pub const DEFAULT_RESOLVER_TIMEOUT_AGENT_PCT: u32 = 50;
 pub const USDC_DECIMALS: u32 = 7;
+/// Sanity floor for a single job budget: 10 USDC in 7-decimal stroops.
+pub const MIN_SANITY_JOB_BUDGET: i128 = 10 * 10_000_000;
+/// Sanity ceiling for a single job budget: 1,000,000 USDC in 7-decimal stroops.
+pub const MAX_SANITY_JOB_BUDGET: i128 = 1_000_000 * 10_000_000;
 pub const DEFAULT_MAX_BIDS_PER_JOB: u32 = 50;
 pub const DEFAULT_MAX_ACTIVE_JOBS_PER_AGENT: u32 = 0;
 /// #133: Default validity of a bid placed without a `valid_until`.
@@ -2843,6 +2847,24 @@ impl AiAgentMarketplace {
         Self::get_config(&env)
     }
 
+    /// Admin: update the per-job budget ceiling.
+    pub fn set_max_job_budget(env: Env, admin: Address, max_job_budget: i128) -> Result<(), Error> {
+        admin.require_auth();
+        let mut config = Self::get_config(&env)?;
+        if config.admin != admin {
+            return Err(Error::Unauthorized);
+        }
+        let old_max_job_budget = config.max_job_budget;
+        config.max_job_budget = max_job_budget;
+        Self::validate_config(&config)?;
+        env.storage().instance().set(&DataKey::Config, &config);
+        env.events().publish(
+            (symbol_short!("config_upd"), symbol_short!("max_budget")),
+            (old_max_job_budget, max_job_budget),
+        );
+        Ok(())
+    }
+
     /// Get platform statistics
     pub fn get_platform_stats(env: Env) -> PlatformStats {
         Self::get_platform_stats(&env).unwrap_or(PlatformStats {
@@ -3150,8 +3172,8 @@ impl AiAgentMarketplace {
     /// #103 / #104: Validate every `Config` field.
     ///
     /// Rules:
-    /// - `min_job_budget` must be strictly positive (`> 0`), otherwise
-    ///   zero-value jobs would be allowed through.
+    /// - `min_job_budget` and `max_job_budget` must be within the configured
+    ///   USDC sanity range, and the maximum may not be below the minimum.
     /// - `max_job_deadline_days`, `dispute_window_days` and
     ///   `escrow_expiry_days` must be strictly positive (`> 0`); a zero
     ///   deadline cap would make `post_job` always fail.
@@ -3162,7 +3184,15 @@ impl AiAgentMarketplace {
     ///
     /// Returns `Error::InvalidConfig` when any rule is violated.
     fn validate_config(config: &Config) -> Result<(), Error> {
-        if config.min_job_budget <= 0 {
+        if config.min_job_budget < MIN_SANITY_JOB_BUDGET
+            || config.min_job_budget > MAX_SANITY_JOB_BUDGET
+        {
+            return Err(Error::InvalidConfig);
+        }
+        if config.max_job_budget < MIN_SANITY_JOB_BUDGET
+            || config.max_job_budget > MAX_SANITY_JOB_BUDGET
+            || config.max_job_budget < config.min_job_budget
+        {
             return Err(Error::InvalidConfig);
         }
         if config.max_job_deadline_days == 0 {
