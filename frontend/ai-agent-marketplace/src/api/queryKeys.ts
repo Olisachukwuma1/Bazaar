@@ -52,6 +52,39 @@ export const queryKeys = {
     all: () => [...queryKeys.all, 'payments'] as const,
     byClient: (client: string | null) => [...queryKeys.payments.all(), client] as const,
   },
+
+  disputes: {
+    all: () => [...queryKeys.all, 'disputes'] as const,
+    detail: (disputeId: number) => [...queryKeys.disputes.all(), 'detail', disputeId] as const,
+    byJob: (jobId: number) => [...queryKeys.disputes.all(), 'job', jobId] as const,
+    evidence: (disputeId: number) => [...queryKeys.disputes.all(), 'evidence', disputeId] as const,
+    fee: () => [...queryKeys.disputes.all(), 'fee'] as const,
+  },
+
+  resolver: {
+    all: () => [...queryKeys.all, 'resolver'] as const,
+    assigned: (resolver: string | null, status: string | null) =>
+      [...queryKeys.resolver.all(), 'assigned', resolver, status] as const,
+  },
+
+  admin: {
+    all: () => [...queryKeys.all, 'admin'] as const,
+    address: () => [...queryKeys.admin.all(), 'address'] as const,
+    config: () => [...queryKeys.admin.all(), 'config'] as const,
+    paused: () => [...queryKeys.admin.all(), 'paused'] as const,
+    verifiers: () => [...queryKeys.admin.all(), 'verifiers'] as const,
+    resolvers: () => [...queryKeys.admin.all(), 'resolvers'] as const,
+  },
+
+  verifier: {
+    all: () => [...queryKeys.all, 'verifier'] as const,
+    registration: (verifier: string | null) =>
+      [...queryKeys.verifier.all(), 'registration', verifier] as const,
+    attestationsByVerifier: (verifier: string | null) =>
+      [...queryKeys.verifier.all(), 'attestations', 'verifier', verifier] as const,
+    attestationsForAgent: (agentId: number) =>
+      [...queryKeys.verifier.all(), 'attestations', 'agent', agentId] as const,
+  },
 } as const;
 
 /** Shared stale times (milliseconds) for the data layer. */

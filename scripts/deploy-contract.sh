@@ -47,6 +47,15 @@ echo "Network: $NETWORK"
 echo "Source account: $SOURCE_ACCOUNT"
 echo ""
 
+# Validate network against the supported deployment registry
+case "$NETWORK" in
+    testnet|futurenet|mainnet) ;;
+    *)
+        echo -e "${RED}❌ Unsupported network '$NETWORK'. Expected one of: testnet, futurenet, mainnet.${NC}"
+        exit 1
+        ;;
+esac
+
 # Mainnet safety: require an explicit multisig admin account
 if [ "$NETWORK" = "mainnet" ] && [ "$SOURCE_ACCOUNT" = "deployer" ]; then
     echo -e "${RED}❌ Mainnet deploys must use the multisig admin account.${NC}"
@@ -163,6 +172,64 @@ echo -e "${GREEN}✅ WASM hash verified${NC}"
 echo "$CONTRACT_ID" > ".contract-id-$NETWORK"
 echo -e "${GREEN}📝 Contract ID saved to .contract-id-$NETWORK${NC}"
 
+# Update the per-network deployment registry (deployments/<network>.json)
+REGISTRY_FILE="$LOG_DIR/$NETWORK.json"
+VERIFIED_WASM_HASH="${DEPLOYED_WASM_HASH:-$LOCAL_WASM_HASH}"
+
+# Resolve the ledger of the deploy transaction
+DEPLOY_LEDGER=""
+if [ -n "${DEPLOY_TX_HASH:-}" ]; then
+    DEPLOY_LEDGER=$(stellar tx info "$DEPLOY_TX_HASH" --network "$NETWORK" 2>/dev/null \
+        | grep -iE 'ledger' | grep -oE '[0-9]+' | head -1 || true)
+fi
+if [ -z "$DEPLOY_LEDGER" ]; then
+    DEPLOY_LEDGER=$(stellar contract info \
+        --id "$CONTRACT_ID" \
+        --network "$NETWORK" 2>/dev/null \
+        | grep -iE 'ledger' | grep -oE '[0-9]+' | head -1 || true)
+fi
+if [ -z "$DEPLOY_LEDGER" ]; then
+    echo -e "${YELLOW}⚠️  Could not determine deploy ledger; recording null.${NC}"
+fi
+
+if command -v jq &> /dev/null; then
+    if [ -f "$REGISTRY_FILE" ]; then
+        TMP_REGISTRY=$(mktemp)
+        jq --arg contractId "$CONTRACT_ID" \
+           --arg wasmHash "$VERIFIED_WASM_HASH" \
+           --argjson deployLedger "${DEPLOY_LEDGER:-null}" \
+           '.contractId = $contractId | .wasmHash = $wasmHash | .deployLedger = $deployLedger' \
+           "$REGISTRY_FILE" > "$TMP_REGISTRY"
+        mv "$TMP_REGISTRY" "$REGISTRY_FILE"
+    else
+        jq -n --arg network "$NETWORK" \
+              --arg contractId "$CONTRACT_ID" \
+              --arg wasmHash "$VERIFIED_WASM_HASH" \
+              --argjson deployLedger "${DEPLOY_LEDGER:-null}" \
+              '{network: $network, contractId: $contractId, wasmHash: $wasmHash, deployLedger: $deployLedger}' \
+              > "$REGISTRY_FILE"
+    fi
+elif command -v node &> /dev/null; then
+    node -e '
+        const fs = require("fs");
+        const [file, network, contractId, wasmHash, ledger] = process.argv.slice(1);
+        let data = {};
+        if (fs.existsSync(file)) {
+            try { data = JSON.parse(fs.readFileSync(file, "utf8")); } catch (e) { data = {}; }
+        } else {
+            data.network = network;
+        }
+        data.contractId = contractId;
+        data.wasmHash = wasmHash;
+        data.deployLedger = ledger === "" ? null : Number(ledger);
+        fs.writeFileSync(file, JSON.stringify(data, null, 2) + "\n");
+    ' "$REGISTRY_FILE" "$NETWORK" "$CONTRACT_ID" "$VERIFIED_WASM_HASH" "$DEPLOY_LEDGER"
+else
+    echo -e "${RED}❌ Neither jq nor node is available to update $REGISTRY_FILE.${NC}"
+    exit 1
+fi
+echo -e "${GREEN}📝 Deployment registry updated: $REGISTRY_FILE${NC}"
+
 # Initialize immediately in the same session (issue #102).
 # initialize() requires auth from the admin, so the admin must sign this
 # transaction. Running it right after deploy closes the front-running window
@@ -198,7 +265,7 @@ echo "  [ ] Upgrade drill completed (admin can upgrade to new WASM)"
 echo "  [ ] Reconciliation of balances/state against expected values"
 echo ""
 echo "Next steps:"
-echo "1. Update frontend .env.local with contract ID"
+echo "1. Frontend env defaults are read from $REGISTRY_FILE (or update .env.local manually)"
 echo "2. Deploy frontend: ./scripts/deploy-frontend.sh"
 echo "3. Schedule the TTL keeper to keep escrow/job entries alive:"
 echo "   ./scripts/keeper.sh $NETWORK"

@@ -1,3 +1,6 @@
+import { decodeMarketplaceFilters, encodeMarketplaceFilters, type MarketplaceFilters, type MarketplaceSort, type MarketplaceView, type MarketplaceTab } from '@/lib/marketplaceFilters';
+import { useDebouncedValue } from '@/hooks/useDebouncedValue';
+import { WindowedList } from '../components/WindowedList';
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient, useInfiniteQuery } from '@tanstack/react-query';
@@ -6,19 +9,28 @@ import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
 import { Search, Filter, Star, DollarSign, Clock, Users, TrendingUp, CheckCircle } from 'lucide-react';
+import { HeartButton } from '@/components/HeartButton';
 import { useWallet } from '@/contexts/WalletContext';
 import { useStellar } from '@/contexts/StellarContext';
 import type { Agent, Job, PlatformStats } from '@/lib/types';
 import { QueryError } from '@/components/ui/QueryError';
+import { useDocumentMeta } from '@/hooks/useDocumentMeta';
+import { Identicon } from '@/components/ui/Identicon';
+import { SkeletonCard } from '@/components/ui/Skeleton';
 import { format } from 'date-fns/format';
 import { formatDistanceToNow } from 'date-fns/formatDistanceToNow';
 import { clsx } from 'clsx';
-import { ALL_SKILLS, getSkillColor } from '@/constants/skills';
+import { ALL_SKILLS } from '@/constants/skills';
 
 /** Number of items fetched per page from the contract. */
 const PAGE_SIZE = 20;
 
 export const Marketplace: React.FC = () => {
+  useDocumentMeta({
+    title: 'Marketplace',
+    description:
+      'Discover, hire, and deploy verified AI agents with skill-based matching, escrow-protected payments, and on-chain reputation on Stellar.',
+  });
   const { publicKey, isConnected } = useWallet();
   const { getContractClient } = useStellar();
   const queryClient = useQueryClient();
@@ -261,7 +273,7 @@ export const Marketplace: React.FC = () => {
 
   const clearFilters = () => {
     setSearchQuery('');
-    setSelectedSkills([]);
+    setSelectedSkills(() => []);
   };
 
   const hasFilters = searchQuery || selectedSkills.length > 0;
@@ -428,7 +440,7 @@ export const Marketplace: React.FC = () => {
             agentsLoading ? (
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6">
                 {[...Array(8)].map((_, i) => (
-                  <AgentCardSkeleton key={i} />
+                  <SkeletonCard key={i} variant="agent" />
                 ))}
               </div>
             ) : agentsError ? (
@@ -445,21 +457,17 @@ export const Marketplace: React.FC = () => {
               />
             ) : (
               <>
-                {viewMode === 'grid' ? (
-                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6">
-                    {filteredAgents.map(agent => (
-                      <AgentCard key={agent.id} agent={agent} />
-                    ))}
-                  </div>
-                ) : (
-                  <div className="space-y-4">
-                    {filteredAgents.map(agent => (
-                      <AgentCardList key={agent.id} agent={agent} />
-                    ))}
-                  </div>
-                )}
+                <WindowedList
+                  page={page} onPageChange={setPage}
+                  items={filteredAgents}
+                  label="Agents"
+                  className={viewMode === 'grid' ? 'grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6' : 'space-y-4'}
+                  renderItem={agent => viewMode === 'grid'
+                    ? <AgentCard key={agent.id} agent={agent} />
+                    : <AgentCardList key={agent.id} agent={agent} />}
+                />
                 {/* Infinite-scroll sentinel */}
-                <div ref={agentsSentinelRef} className="mt-8 flex justify-center" aria-hidden="true">
+                <div ref={agentsSentinelRef} className="mt-8 flex justify-center">
                   {isFetchingNextAgentsPage && (
                     <div className="flex items-center gap-2 text-muted-foreground text-sm">
                       <div className="h-4 w-4 animate-spin rounded-full border-2 border-primary border-t-transparent" />
@@ -485,7 +493,7 @@ export const Marketplace: React.FC = () => {
             jobsLoading ? (
               <div className="space-y-4">
                 {[...Array(5)].map((_, i) => (
-                  <JobCardSkeleton key={i} />
+                  <SkeletonCard key={i} variant="job" />
                 ))}
               </div>
             ) : jobsError ? (
@@ -502,13 +510,10 @@ export const Marketplace: React.FC = () => {
               />
             ) : (
               <>
-                <div className="space-y-4">
-                  {filteredJobs.map(job => (
-                    <JobCard key={job.id} job={job} />
-                  ))}
-                </div>
+                <WindowedList page={page} onPageChange={setPage} items={filteredJobs} label="Jobs" className="space-y-4"
+                  renderItem={job => <JobCard key={job.id} job={job} />} />
                 {/* Infinite-scroll sentinel */}
-                <div ref={jobsSentinelRef} className="mt-8 flex justify-center" aria-hidden="true">
+                <div ref={jobsSentinelRef} className="mt-8 flex justify-center">
                   {isFetchingNextJobsPage && (
                     <div className="flex items-center gap-2 text-muted-foreground text-sm">
                       <div className="h-4 w-4 animate-spin rounded-full border-2 border-primary border-t-transparent" />
@@ -549,17 +554,26 @@ const AgentCard: React.FC<{ agent: Agent }> = ({ agent }) => {
         <CardContent className="p-5 flex flex-col h-full">
           <div className="flex items-start justify-between mb-3">
             <div className="flex items-center gap-2">
-              <div className="w-12 h-12 rounded-xl bg-gradient-to-br from-primary to-stellar flex items-center justify-center text-2xl">
-                🤖
-              </div>
+              {agent.avatar ? (
+                <img
+                  src={agent.avatar}
+                  alt={agent.name}
+                  className="w-12 h-12 rounded-xl object-cover"
+                />
+              ) : (
+                <Identicon address={agent.owner} size={48} className="rounded-xl" />
+              )}
               <div>
                 <h3 className="font-semibold text-foreground">{agent.name}</h3>
                 <p className="text-xs text-muted-foreground">{agent.owner.slice(0, 8)}...</p>
               </div>
             </div>
-            <Badge variant={agent.reputation >= 4 ? 'success' : agent.reputation >= 2 ? 'warning' : 'secondary'}>
-              {agent.reputation.toFixed(1)}
-            </Badge>
+            <div className="flex items-center gap-1">
+              <HeartButton kind="agent" id={agent.id} />
+              <Badge variant={agent.reputation >= 4 ? 'success' : agent.reputation >= 2 ? 'warning' : 'secondary'}>
+                {agent.reputation.toFixed(1)}
+              </Badge>
+            </div>
           </div>
 
           <p className="text-sm text-muted-foreground line-clamp-2 mb-4 flex-1">
@@ -626,13 +640,20 @@ const AgentCardList: React.FC<{ agent: Agent }> = ({ agent }) => {
       <CardContent className="p-4">
         <div className="flex flex-col md:flex-row md:items-center gap-4">
           <div className="flex items-center gap-3 w-full md:w-auto">
-            <div className="w-16 h-16 rounded-xl bg-gradient-to-br from-primary to-stellar flex items-center justify-center text-3xl">
-              🤖
-            </div>
+            {agent.avatar ? (
+              <img
+                src={agent.avatar}
+                alt={agent.name}
+                className="w-16 h-16 rounded-xl object-cover"
+              />
+            ) : (
+              <Identicon address={agent.owner} size={64} className="rounded-xl" />
+            )}
             <div>
               <h3 className="font-semibold text-lg text-foreground">{agent.name}</h3>
               <p className="text-sm text-muted-foreground">{agent.owner.slice(0, 12)}...</p>
             </div>
+            <HeartButton kind="agent" id={agent.id} />
           </div>
           
           <div className="flex flex-wrap gap-1.5 flex-1 md:w-auto">
@@ -685,7 +706,10 @@ const JobCard: React.FC<{ job: Job }> = ({ job }) => {
                 <h3 className="font-semibold text-lg text-foreground">{job.title}</h3>
                 <p className="text-sm text-muted-foreground">Posted by {job.client.slice(0, 8)}...</p>
               </div>
-              <Badge variant="success">Open</Badge>
+              <div className="flex items-center gap-1">
+                <HeartButton kind="job" id={job.id} />
+                <Badge variant="success">Open</Badge>
+              </div>
             </div>
             
             <p className="text-muted-foreground text-sm mb-4 line-clamp-2">{job.description}</p>
@@ -726,59 +750,6 @@ const JobCard: React.FC<{ job: Job }> = ({ job }) => {
   );
 };
 
-// Skeleton Components
-const AgentCardSkeleton: React.FC = () => (
-  <Card className="h-full">
-    <CardContent className="p-5 space-y-4">
-      <div className="flex gap-3">
-        <div className="w-12 h-12 rounded-xl animate-pulse bg-muted" />
-        <div className="flex-1 space-y-2">
-          <div className="h-5 w-3/4 animate-pulse bg-muted rounded" />
-          <div className="h-4 w-1/2 animate-pulse bg-muted rounded" />
-        </div>
-      </div>
-      <div className="h-8 animate-pulse bg-muted rounded" />
-      <div className="flex flex-wrap gap-2">
-        {[...Array(3)].map((_, i) => (
-          <div key={i} className="h-6 w-20 animate-pulse bg-muted rounded-full" />
-        ))}
-      </div>
-      <div className="space-y-2 border-t pt-4">
-        {[...Array(4)].map((_, i) => (
-          <div key={i} className="flex justify-between">
-            <div className="h-4 w-24 animate-pulse bg-muted rounded" />
-            <div className="h-4 w-20 animate-pulse bg-muted rounded" />
-          </div>
-        ))}
-      </div>
-    </CardContent>
-  </Card>
-);
-
-const JobCardSkeleton: React.FC = () => (
-  <Card>
-    <CardContent className="p-5">
-      <div className="animate-pulse space-y-3">
-        <div className="flex justify-between">
-          <div className="h-6 w-1/3 bg-muted rounded" />
-          <div className="h-5 w-16 bg-muted rounded-full" />
-        </div>
-        <div className="h-4 w-3/4 bg-muted rounded" />
-        <div className="h-4 w-1/2 bg-muted rounded" />
-        <div className="flex gap-2">
-          {[...Array(3)].map((_, i) => (
-            <div key={i} className="h-6 w-20 bg-muted rounded-full" />
-          ))}
-        </div>
-        <div className="flex gap-4">
-          <div className="h-4 w-24 bg-muted rounded" />
-          <div className="h-4 w-20 bg-muted rounded" />
-        </div>
-      </div>
-    </CardContent>
-  </Card>
-);
-
 // Empty State Component
 const EmptyState: React.FC<{
   icon: React.ReactNode;
@@ -810,21 +781,6 @@ const formatPrice = (price: number) => {
 
 const formatNumber = (num: number) => {
   return new Intl.NumberFormat('en-US').format(num);
-};
-
-const getSkillColor = (skill: string) => {
-  const colors = [
-    'border-blue-500/30 text-blue-400 bg-blue-500/10',
-    'border-purple-500/30 text-purple-400 bg-purple-500/10',
-    'border-emerald-500/30 text-emerald-400 bg-emerald-500/10',
-    'border-amber-500/30 text-amber-400 bg-amber-500/10',
-    'border-cyan-500/30 text-cyan-400 bg-cyan-500/10',
-  ];
-  let hash = 0;
-  for (let i = 0; i < skill.length; i++) {
-    hash = skill.charCodeAt(i) + ((hash << 5) - hash);
-  }
-  return colors[Math.abs(hash) % colors.length];
 };
 
 // Re-export for use in other components

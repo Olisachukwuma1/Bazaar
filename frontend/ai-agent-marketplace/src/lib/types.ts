@@ -80,6 +80,148 @@ export interface Dispute {
   resolution: DisputeResolution | null;
   /** Unix timestamp (seconds) the dispute was resolved, or `null`. */
   resolvedAt: number | null;
+  /** Optional evidence entries attached to the dispute. */
+  evidence?: DisputeEvidence[];
+  /** Optional state-transition timeline for the dispute. */
+  timeline?: DisputeTimelineEntry[];
+  /** Optional fee charged for resolving the dispute (raw token base units). */
+  fee?: number;
+  /** Optional resolver assigned to the dispute. */
+  resolver?: string | null;
+  /** Optional deadline (unix seconds) by which the dispute must be resolved. */
+  resolverDeadline?: number | null;
+  /** Optional free-form rationale supplied by the resolver. */
+  rationale?: string | null;
+  /** Optional transaction hash of the resolution transaction. */
+  resolutionTxHash?: string | null;
+  /**
+   * Optional index of the milestone this dispute targets, for milestone-based
+   * escrow. `null`/`undefined` when the dispute targets the whole job escrow.
+   */
+  milestoneIndex?: number | null;
+}
+
+/**
+ * A piece of evidence submitted by either party to a dispute.
+ *
+ * `uri` is typically an `ipfs://` URI (or an HTTPS gateway URL) pointing at the
+ * uploaded artefact. `submitter` is the Stellar address that submitted it.
+ */
+export interface DisputeEvidence {
+  /** Stable identifier for the evidence entry (index or hash). */
+  id: string;
+  /** IPFS (or HTTPS) URI of the evidence artefact. */
+  uri: string;
+  /** Address of the party that submitted the evidence. */
+  submitter: string;
+  /** Unix timestamp (seconds) the evidence was submitted. */
+  submittedAt: number;
+  /** Optional human-readable description of the evidence. */
+  description?: string;
+  /** Optional content type / MIME type of the artefact. */
+  contentType?: string;
+}
+
+/** The lifecycle states a dispute can move through. */
+export type DisputeState =
+  | 'Raised'
+  | 'EvidenceSubmitted'
+  | 'Assigned'
+  | 'Resolved'
+  | 'Cancelled';
+
+/**
+ * A single entry in a dispute's state-transition timeline, used to render the
+ * dispute page timeline.
+ */
+export interface DisputeTimelineEntry {
+  state: DisputeState;
+  /** Unix timestamp (seconds) the transition occurred. */
+  timestamp: number;
+  /** Address that triggered the transition, when known. */
+  actor?: string;
+  /** Optional note describing the transition. */
+  note?: string;
+  /** Optional transaction hash associated with the transition. */
+  txHash?: string;
+}
+
+/**
+ * A dispute assigned to a resolver, as shown in the resolver dashboard queue.
+ */
+export interface ResolverAssignment {
+  jobId: number;
+  /** Address of the resolver the dispute is assigned to. */
+  resolver: string;
+  /** Unix timestamp (seconds) the dispute was assigned. */
+  assignedAt: number;
+  /** Unix timestamp (seconds) by which the dispute must be resolved. */
+  deadline: number;
+  /** Current status of the assignment. */
+  status: 'Pending' | 'InProgress' | 'Resolved' | 'Expired';
+  /** Optional dispute snapshot for convenience in the queue UI. */
+  dispute?: Dispute;
+}
+
+/**
+ * On-chain admin configuration surfaced in the admin console.
+ */
+export interface AdminConfig {
+  /** Address holding admin authority. */
+  admin: string;
+  /** Whether the marketplace is currently paused. */
+  paused: boolean;
+  /** Platform fee in basis points (e.g. 250 = 2.5%). */
+  feeBps: number;
+  /** Address that receives platform fees. */
+  feeRecipient: string;
+  /** Minimum dispute fee (raw token base units). */
+  disputeFee: number;
+  /** Maximum dispute window in seconds. */
+  disputeWindow: number;
+  /** Optional list of registered resolver addresses. */
+  resolvers?: string[];
+  /** Optional list of registered verifier addresses. */
+  verifiers?: string[];
+}
+
+/**
+ * A registered skill verifier, as shown in the verifier console.
+ */
+export interface VerifierEntry {
+  address: string;
+  /** Optional display name for the verifier. */
+  name?: string;
+  /** Unix timestamp (seconds) the verifier was registered. */
+  registeredAt: number;
+  /** Whether the verifier is currently active. */
+  active: boolean;
+}
+
+/**
+ * A skill attestation issued by a registered verifier.
+ */
+export interface SkillAttestation {
+  /** Stable identifier for the attestation. */
+  id: string;
+  /** Agent id the attestation applies to. */
+  agentId: number;
+  /** Agent owner address the attestation applies to. */
+  agent: string;
+  /** Skill name being attested. */
+  skill: string;
+  /** IPFS (or HTTPS) URI of the supporting evidence. */
+  evidenceUri: string;
+  /** Unix timestamp (seconds) the attestation expires, or `null` if none. */
+  expiresAt: number | null;
+  /** Address of the verifier that issued the attestation. */
+  issuer: string;
+  /** Unix timestamp (seconds) the attestation was issued. */
+  issuedAt: number;
+  /** Whether the attestation has been revoked. */
+  revoked: boolean;
+  /** Unix timestamp (seconds) the attestation was revoked, if applicable. */
+  revokedAt?: number | null;
 }
 
 export interface Agent {
@@ -110,6 +252,33 @@ export interface Bid {
   status: BidStatus;
 }
 
+/** Lifecycle states of a single milestone within a job's escrow. */
+export type MilestoneStatus =
+  | 'Pending'
+  | 'Submitted'
+  | 'Approved'
+  | 'Disputed'
+  | 'Refunded';
+
+/**
+ * A single milestone of a milestone-based escrow, mirroring the on-chain
+ * `Milestone` struct. Each milestone is released independently on approval.
+ */
+export interface Milestone {
+  /** Zero-based index of the milestone within the job. */
+  index: number;
+  /** Amount held for this milestone, in raw token base units. */
+  amount: number;
+  /** Current status of the milestone. */
+  status: MilestoneStatus;
+  /** Hash of the submitted deliverable for this milestone, if any. */
+  deliverableHash?: string | null;
+  /** Unix timestamp (seconds) the deliverable was submitted, if any. */
+  submittedAt?: number | null;
+  /** Unix timestamp (seconds) the milestone was approved/released, if any. */
+  approvedAt?: number | null;
+}
+
 export interface Job {
   id: number;
   client: string;
@@ -118,6 +287,8 @@ export interface Job {
   category: string;
   requiredSkills: string[];
   budget: number;
+  /** Token contract address the job is priced and escrowed in. */
+  token: string;
   deadline: number;
   status: JobStatus;
   assignedAgent: string | null;
@@ -146,6 +317,11 @@ export interface Job {
   completedAt: number | null;
   deliverableHash: string | null;
   disputeRaised: boolean;
+  /**
+   * Optional milestone breakdown for milestone-based escrow. Absent/empty for
+   * jobs using a single lump-sum escrow.
+   */
+  milestones?: Milestone[];
 }
 
 export interface Category {
@@ -233,6 +409,44 @@ export interface PaymentRecord {
 }
 
 /**
+ * A downloadable per-job receipt for a completed job.
+ *
+ * Amounts are raw token base units (apply the token's decimals when formatting
+ * for display/export). Timestamps are provided in both ISO 8601 (UTC) and a
+ * human-readable local time string so receipts and CSV exports can show both.
+ */
+export interface Receipt {
+  jobId: number;
+  jobTitle: string;
+  client: string;
+  agent: string;
+  /** Total amount held in escrow, in raw token base units. */
+  amount: number;
+  /** Platform fee deducted from the payout, in raw token base units. */
+  fee: number;
+  /** Net amount paid out to the agent, in raw token base units. */
+  netAmount: number;
+  /** Token contract address used for the payment. */
+  token: string;
+  /** Transaction hash of the escrow funding transaction, if available. */
+  fundingTxHash: string | null;
+  /** Transaction hash of the escrow release/payout transaction, if available. */
+  releaseTxHash: string | null;
+  /** Transaction hash of the refund transaction, if the job was refunded. */
+  refundTxHash: string | null;
+  /** Unix timestamp (seconds) the job was completed. */
+  completedAt: number;
+  /** ISO 8601 (UTC) timestamp of completion. */
+  completedAtIso: string;
+  /** Local-time formatted timestamp of completion. */
+  completedAtLocal: string;
+  /** ISO 8601 (UTC) timestamp the receipt was generated. */
+  generatedAtIso: string;
+  /** Local-time formatted timestamp the receipt was generated. */
+  generatedAtLocal: string;
+}
+
+/**
  * A denylisted address. Managed by the admin multisig on-chain (or via the
  * frontend blocklist config) so entries can be added/removed without a
  * redeploy.
@@ -258,4 +472,59 @@ export interface ComplianceConfig {
   denylist: DenylistEntry[];
   /** Whether the compliance check is enforced. */
   enabled: boolean;
+}
+
+/** The kinds of contract events surfaced in the in-app notification centre. */
+export type NotificationKind =
+  | 'bid'
+  | 'acceptance'
+  | 'deliverable'
+  | 'dispute';
+
+/**
+ * A single in-app notification derived from a contract event for the
+ * connected address. `read` is persisted locally (e.g. localStorage) so the
+ * unread count survives reloads.
+ */
+export interface Notification {
+  /** Stable identifier for the notification (e.g. tx hash + event index). */
+  id: string;
+  /** Category of the underlying contract event. */
+  kind: NotificationKind;
+  /** Short headline shown in the notification list. */
+  title: string;
+  /** Longer human-readable description of the event. */
+  message: string;
+  /** In-app route to navigate to when the notification is clicked. */
+  link: string;
+  /** Unix timestamp (seconds) the event occurred. */
+  timestamp: number;
+  /** Whether the notification has been marked as read. */
+  read: boolean;
+}
+
+/** Supported time ranges for the agent leaderboard filter. */
+export type LeaderboardTimeRange = '7d' | '30d' | '90d' | 'all';
+
+/**
+ * A single row in the agent leaderboard, aggregating reputation, volume and
+ * category information for one agent.
+ */
+export interface LeaderboardEntry {
+  /** Agent id on-chain. */
+  agentId: number;
+  /** Agent owner address. */
+  agent: string;
+  /** Display name of the agent. */
+  name: string;
+  /** Reputation score (higher is better). */
+  reputation: number;
+  /** Total volume transacted, in raw token base units. */
+  volume: number;
+  /** Number of completed jobs contributing to the entry. */
+  completedJobs: number;
+  /** Primary category / skill the agent is ranked under. */
+  category: string;
+  /** Optional avatar image URL (`ipfs://` or `https://`). */
+  avatar?: string;
 }
