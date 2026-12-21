@@ -481,7 +481,7 @@ const { data: agents } = useQuery(['agents'], fetchAgents, {
 |-----------|---------|-------------|
 | `platform_fee_bps` | 100 | Platform fee (1% = 100 bps) |
 | `min_job_budget` | 10_000_000 | Minimum job budget (10 USDC) |
-| `max_job_deadline_days` | 30 | Maximum job deadline |
+| `max_job_deadline_days` | 30 | Sets `Config.max_deadline_days`; `post_job` accepts this limit (inclusive) and rejects longer deadlines |
 | `dispute_window_days` | 7 | Days to raise dispute after completion; also the timeout after which either party may call `resolve_dispute_fallback` |
 | `platform_fee_bps_dispute` | 200 | Higher fee for disputed jobs (2%) |
 | `escrow_expiry_days` | 30 | Auto-refund after expiry |
