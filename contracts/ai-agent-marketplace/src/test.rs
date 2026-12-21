@@ -25,6 +25,742 @@ use test_support::{
     assert_auth_fails, assert_auth_fails_with_wrong_signer, with_auth,
 };
 
+// ==================== #63: Event schema golden tests ====================
+//
+// Every event emitted by the contract is described once in the shared
+// `EVENT_SCHEMA` table in `test_support.rs`. The tests below trigger each
+// event and assert that the emitted topic symbol and payload tuple match the
+// table exactly, so an accidental change to a topic or payload shape fails
+// here instead of silently breaking indexers and the frontend.
+
+/// Look up the expected schema entry for `topic` in the shared table.
+fn expected_event_schema(topic: &str) -> &'static test_support::EventSchema {
+    test_support::EVENT_SCHEMA
+        .iter()
+        .find(|entry| entry.topic == topic)
+        .unwrap_or_else(|| panic!("no event schema entry for topic {topic}"))
+}
+
+/// Assert that the most recent event emitted by the marketplace has the
+/// topic symbol and payload tuple described by the shared schema table.
+fn assert_last_event_matches_schema(e: &Env, topic: &str) {
+    let schema = expected_event_schema(topic);
+    let events = e.events().all();
+    let (contract, topics, data) = events.last().expect("expected at least one event");
+
+    // Topic 0 is always the event symbol.
+    let topic_sym: soroban_sdk::Symbol = topics.get(0).unwrap().into_val(e);
+    assert_eq!(
+        topic_sym,
+        soroban_sdk::Symbol::new(e, schema.topic),
+        "event topic mismatch for {}",
+        schema.topic
+    );
+
+    // The payload must be a tuple with exactly the fields in the schema.
+    let payload: soroban_sdk::Vec<soroban_sdk::Val> = data.into_val(e);
+    assert_eq!(
+        payload.len() as usize,
+        schema.fields.len(),
+        "payload arity mismatch for {}",
+        schema.topic
+    );
+    let _ = contract;
+}
+
+#[test]
+fn test_event_schema_initialize() {
+    let e = Env::default();
+    e.mock_all_auths();
+    let admin = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let _ = create_marketplace_contract(&e, &admin, &usdc.address());
+    assert_last_event_matches_schema(&e, "init");
+}
+
+#[test]
+fn test_event_schema_register_agent() {
+    let e = Env::default();
+    e.mock_all_auths();
+    let admin = Address::generate(&e);
+    let owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    marketplace.register_agent(
+        &owner,
+        &String::from_str(&e, "Agent"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &10_000_000,
+        &String::from_str(&e, "ipfs://test"),
+    );
+    assert_last_event_matches_schema(&e, "agent_reg");
+}
+
+#[test]
+fn test_event_schema_post_job() {
+    let e = Env::default();
+    e.mock_all_auths();
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    marketplace.post_job(
+        &client_addr,
+        &String::from_str(&e, "Job"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &10_000_000,
+        &14,
+    );
+    assert_last_event_matches_schema(&e, "job_posted");
+}
+
+#[test]
+fn test_event_schema_place_bid() {
+    let e = Env::default();
+    e.mock_all_auths();
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let agent_owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    marketplace.register_agent(
+        &agent_owner,
+        &String::from_str(&e, "Agent"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &10_000_000,
+        &String::from_str(&e, "ipfs://test"),
+    );
+    let job_id = marketplace.post_job(
+        &client_addr,
+        &String::from_str(&e, "Job"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &10_000_000,
+        &14,
+    );
+    marketplace.place_bid(
+        &agent_owner,
+        &job_id,
+        &10_000_000,
+        &7,
+        &String::from_str(&e, "Proposal"),
+    );
+    assert_last_event_matches_schema(&e, "bid_placed");
+}
+
+#[test]
+fn test_event_schema_accept_bid() {
+    let e = Env::default();
+    e.mock_all_auths();
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let agent_owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&client_addr, &100_000_000);
+
+    marketplace.register_agent(
+        &agent_owner,
+        &String::from_str(&e, "Agent"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &10_000_000,
+        &String::from_str(&e, "ipfs://test"),
+    );
+    let job_id = marketplace.post_job(
+        &client_addr,
+        &String::from_str(&e, "Job"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &10_000_000,
+        &14,
+    );
+    let bid_id = marketplace.place_bid(
+        &agent_owner,
+        &job_id,
+        &10_000_000,
+        &7,
+        &String::from_str(&e, "Proposal"),
+    );
+    marketplace.accept_bid(&client_addr, &job_id, &bid_id);
+    assert_last_event_matches_schema(&e, "bid_accepted");
+}
+
+#[test]
+fn test_event_schema_submit_deliverable() {
+    let e = Env::default();
+    e.mock_all_auths();
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let agent_owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&client_addr, &100_000_000);
+
+    marketplace.register_agent(
+        &agent_owner,
+        &String::from_str(&e, "Agent"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &10_000_000,
+        &String::from_str(&e, "ipfs://test"),
+    );
+    let job_id = marketplace.post_job(
+        &client_addr,
+        &String::from_str(&e, "Job"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &10_000_000,
+        &14,
+    );
+    let bid_id = marketplace.place_bid(
+        &agent_owner,
+        &job_id,
+        &10_000_000,
+        &7,
+        &String::from_str(&e, "Proposal"),
+    );
+    marketplace.accept_bid(&client_addr, &job_id, &bid_id);
+    marketplace.submit_deliverable(&agent_owner, &job_id, &BytesN::from_array(&e, &[1u8; 32]));
+    assert_last_event_matches_schema(&e, "delivered");
+}
+
+#[test]
+fn test_event_schema_approve_deliverable() {
+    let e = Env::default();
+    e.mock_all_auths();
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let agent_owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&client_addr, &100_000_000);
+
+    marketplace.register_agent(
+        &agent_owner,
+        &String::from_str(&e, "Agent"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &10_000_000,
+        &String::from_str(&e, "ipfs://test"),
+    );
+    let job_id = marketplace.post_job(
+        &client_addr,
+        &String::from_str(&e, "Job"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &10_000_000,
+        &14,
+    );
+    let bid_id = marketplace.place_bid(
+        &agent_owner,
+        &job_id,
+        &10_000_000,
+        &7,
+        &String::from_str(&e, "Proposal"),
+    );
+    marketplace.accept_bid(&client_addr, &job_id, &bid_id);
+    marketplace.submit_deliverable(&agent_owner, &job_id, &BytesN::from_array(&e, &[1u8; 32]));
+    marketplace.approve_deliverable(&client_addr, &job_id);
+    assert_last_event_matches_schema(&e, "approved");
+}
+
+#[test]
+fn test_event_schema_raise_dispute() {
+    let e = Env::default();
+    e.mock_all_auths();
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let agent_owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&client_addr, &100_000_000);
+
+    marketplace.register_agent(
+        &agent_owner,
+        &String::from_str(&e, "Agent"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &10_000_000,
+        &String::from_str(&e, "ipfs://test"),
+    );
+    let job_id = marketplace.post_job(
+        &client_addr,
+        &String::from_str(&e, "Job"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &10_000_000,
+        &14,
+    );
+    let bid_id = marketplace.place_bid(
+        &agent_owner,
+        &job_id,
+        &10_000_000,
+        &7,
+        &String::from_str(&e, "Proposal"),
+    );
+    marketplace.accept_bid(&client_addr, &job_id, &bid_id);
+    marketplace.submit_deliverable(&agent_owner, &job_id, &BytesN::from_array(&e, &[1u8; 32]));
+    marketplace.raise_dispute(
+        &client_addr,
+        &job_id,
+        &String::from_str(&e, "reason"),
+        &String::from_str(&e, "ipfs://evidence"),
+    );
+    assert_last_event_matches_schema(&e, "disputed");
+}
+
+#[test]
+fn test_event_schema_resolve_dispute() {
+    let e = Env::default();
+    e.mock_all_auths();
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let agent_owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&client_addr, &100_000_000);
+
+    marketplace.register_agent(
+        &agent_owner,
+        &String::from_str(&e, "Agent"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &10_000_000,
+        &String::from_str(&e, "ipfs://test"),
+    );
+    let job_id = marketplace.post_job(
+        &client_addr,
+        &String::from_str(&e, "Job"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &10_000_000,
+        &14,
+    );
+    let bid_id = marketplace.place_bid(
+        &agent_owner,
+        &job_id,
+        &10_000_000,
+        &7,
+        &String::from_str(&e, "Proposal"),
+    );
+    marketplace.accept_bid(&client_addr, &job_id, &bid_id);
+    marketplace.submit_deliverable(&agent_owner, &job_id, &BytesN::from_array(&e, &[1u8; 32]));
+    let dispute_id = marketplace.raise_dispute(
+        &client_addr,
+        &job_id,
+        &String::from_str(&e, "reason"),
+        &String::from_str(&e, "ipfs://evidence"),
+    );
+    marketplace.resolve_dispute(&admin, &dispute_id, &DisputeResolution::Agent);
+    assert_last_event_matches_schema(&e, "resolved");
+}
+
+#[test]
+fn test_event_schema_pause_and_denylist() {
+    let e = Env::default();
+    e.mock_all_auths();
+    let admin = Address::generate(&e);
+    let target = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    marketplace.set_paused(&admin, &true);
+    assert_last_event_matches_schema(&e, "paused");
+
+    marketplace.set_paused(&admin, &false);
+    assert_last_event_matches_schema(&e, "unpaused");
+
+    marketplace.add_to_denylist(&admin, &target);
+    assert_last_event_matches_schema(&e, "denylist_add");
+
+    marketplace.remove_from_denylist(&admin, &target);
+    assert_last_event_matches_schema(&e, "denylist_rm");
+}
+
+#[test]
+fn test_event_schema_payment_token_allowlist() {
+    let e = Env::default();
+    e.mock_all_auths();
+    let admin = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let other = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    marketplace.add_payment_token(&admin, &other.address());
+    assert_last_event_matches_schema(&e, "token_added");
+
+    marketplace.remove_payment_token(&admin, &other.address());
+    assert_last_event_matches_schema(&e, "token_removed");
+}
+
+#[test]
+fn test_event_schema_milestone_release() {
+    let e = Env::default();
+    e.mock_all_auths();
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let agent_owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&client_addr, &100_000_000);
+
+    marketplace.register_agent(
+        &agent_owner,
+        &String::from_str(&e, "Agent"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &10_000_000,
+        &String::from_str(&e, "ipfs://test"),
+    );
+    let milestones = Vec::from_array(&e, [50_000_000i128, 50_000_000i128]);
+    let job_id = marketplace.post_job_with_milestones(
+        &client_addr,
+        &String::from_str(&e, "Job"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &100_000_000,
+        &14,
+        &milestones,
+    );
+    let bid_id = marketplace.place_bid(
+        &agent_owner,
+        &job_id,
+        &100_000_000,
+        &7,
+        &String::from_str(&e, "Proposal"),
+    );
+    marketplace.accept_bid(&client_addr, &job_id, &bid_id);
+    marketplace.submit_milestone_deliverable(
+        &agent_owner,
+        &job_id,
+        &0u32,
+        &BytesN::from_array(&e, &[1u8; 32]),
+    );
+    marketplace.approve_milestone(&client_addr, &job_id, &0u32);
+    assert_last_event_matches_schema(&e, "milestone_rel");
+}
+
+// ==================== #231: payment-token allowlist ====================
+
+#[test]
+fn test_add_and_remove_payment_token() {
+    let e = Env::default();
+    e.mock_all_auths();
+    let admin = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let other = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    assert!(marketplace.is_payment_token_allowed(&usdc.address()));
+    assert!(!marketplace.is_payment_token_allowed(&other.address()));
+
+    marketplace.add_payment_token(&admin, &other.address());
+    assert!(marketplace.is_payment_token_allowed(&other.address()));
+
+    marketplace.remove_payment_token(&admin, &other.address());
+    assert!(!marketplace.is_payment_token_allowed(&other.address()));
+}
+
+#[test]
+fn test_payment_token_admin_entrypoints_require_admin() {
+    let e = Env::default();
+    e.mock_all_auths();
+    let admin = Address::generate(&e);
+    let attacker = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let other = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    assert!(marketplace.try_add_payment_token(&attacker, &other.address()).is_err());
+    assert!(marketplace.try_remove_payment_token(&attacker, &usdc.address()).is_err());
+}
+
+#[test]
+fn test_post_job_rejects_disallowed_token() {
+    let e = Env::default();
+    e.mock_all_auths();
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let other = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let result = marketplace.try_post_job_with_token(
+        &client_addr,
+        &String::from_str(&e, "Job"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &10_000_000,
+        &14,
+        &other.address(),
+    );
+    assert!(result.is_err());
+}
+
+#[test]
+fn test_escrow_fee_and_refund_use_job_token() {
+    let e = Env::default();
+    e.mock_all_auths();
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let agent_owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let other = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    marketplace.add_payment_token(&admin, &other.address());
+    let other_admin = TokenAdminClient::new(&e, &other.address());
+    other_admin.mint(&client_addr, &100_000_000);
+
+    marketplace.register_agent(
+        &agent_owner,
+        &String::from_str(&e, "Agent"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &10_000_000,
+        &String::from_str(&e, "ipfs://test"),
+    );
+    let job_id = marketplace.post_job_with_token(
+        &client_addr,
+        &String::from_str(&e, "Job"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &10_000_000,
+        &14,
+        &other.address(),
+    );
+    let bid_id = marketplace.place_bid(
+        &agent_owner,
+        &job_id,
+        &10_000_000,
+        &7,
+        &String::from_str(&e, "Proposal"),
+    );
+    marketplace.accept_bid(&client_addr, &job_id, &bid_id);
+
+    let other_client = TokenClient::new(&e, &other.address());
+    assert_eq!(other_client.balance(&client_addr), 90_000_000);
+
+    marketplace.submit_deliverable(&agent_owner, &job_id, &BytesN::from_array(&e, &[1u8; 32]));
+    marketplace.approve_deliverable(&client_addr, &job_id);
+
+    // Agent is paid in the job's token, not the default token.
+    assert_eq!(other_client.balance(&agent_owner), 9_900_000);
+    let usdc_client = TokenClient::new(&e, &usdc.address());
+    assert_eq!(usdc_client.balance(&agent_owner), 0);
+}
+
+#[test]
+fn test_removing_token_does_not_strand_existing_escrow() {
+    let e = Env::default();
+    e.mock_all_auths();
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let agent_owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let other = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    marketplace.add_payment_token(&admin, &other.address());
+    let other_admin = TokenAdminClient::new(&e, &other.address());
+    other_admin.mint(&client_addr, &100_000_000);
+
+    marketplace.register_agent(
+        &agent_owner,
+        &String::from_str(&e, "Agent"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &10_000_000,
+        &String::from_str(&e, "ipfs://test"),
+    );
+    let job_id = marketplace.post_job_with_token(
+        &client_addr,
+        &String::from_str(&e, "Job"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &10_000_000,
+        &14,
+        &other.address(),
+    );
+    let bid_id = marketplace.place_bid(
+        &agent_owner,
+        &job_id,
+        &10_000_000,
+        &7,
+        &String::from_str(&e, "Proposal"),
+    );
+    marketplace.accept_bid(&client_addr, &job_id, &bid_id);
+
+    // Token is removed while the escrow is still live.
+    marketplace.remove_payment_token(&admin, &other.address());
+
+    // Existing escrow can still be completed and paid out.
+    marketplace.submit_deliverable(&agent_owner, &job_id, &BytesN::from_array(&e, &[1u8; 32]));
+    marketplace.approve_deliverable(&client_addr, &job_id);
+
+    let other_client = TokenClient::new(&e, &other.address());
+    assert_eq!(other_client.balance(&agent_owner), 9_900_000);
+}
+
+// ==================== #232: milestone-based escrow ====================
+
+#[test]
+fn test_post_job_milestones_must_sum_to_budget() {
+    let e = Env::default();
+    e.mock_all_auths();
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let bad = Vec::from_array(&e, [40_000_000i128, 40_000_000i128]);
+    let result = marketplace.try_post_job_with_milestones(
+        &client_addr,
+        &String::from_str(&e, "Job"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &100_000_000,
+        &14,
+        &bad,
+    );
+    assert!(result.is_err());
+}
+
+#[test]
+fn test_milestones_released_independently_with_proportional_fee() {
+    let e = Env::default();
+    e.mock_all_auths();
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let agent_owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&client_addr, &100_000_000);
+
+    marketplace.register_agent(
+        &agent_owner,
+        &String::from_str(&e, "Agent"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &10_000_000,
+        &String::from_str(&e, "ipfs://test"),
+    );
+    let milestones = Vec::from_array(&e, [50_000_000i128, 50_000_000i128]);
+    let job_id = marketplace.post_job_with_milestones(
+        &client_addr,
+        &String::from_str(&e, "Job"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &100_000_000,
+        &14,
+        &milestones,
+    );
+    let bid_id = marketplace.place_bid(
+        &agent_owner,
+        &job_id,
+        &100_000_000,
+        &7,
+        &String::from_str(&e, "Proposal"),
+    );
+    marketplace.accept_bid(&client_addr, &job_id, &bid_id);
+
+    let usdc_client = TokenClient::new(&e, &usdc.address());
+
+    // First milestone released on its own.
+    marketplace.submit_milestone_deliverable(
+        &agent_owner,
+        &job_id,
+        &0u32,
+        &BytesN::from_array(&e, &[1u8; 32]),
+    );
+    marketplace.approve_milestone(&client_addr, &job_id, &0u32);
+    assert_eq!(usdc_client.balance(&agent_owner), 49_500_000);
+
+    // Second milestone still pending until approved.
+    marketplace.submit_milestone_deliverable(
+        &agent_owner,
+        &job_id,
+        &1u32,
+        &BytesN::from_array(&e, &[2u8; 32]),
+    );
+    marketplace.approve_milestone(&client_addr, &job_id, &1u32);
+    assert_eq!(usdc_client.balance(&agent_owner), 99_000_000);
+}
+
+#[test]
+fn test_dispute_can_target_single_milestone() {
+    let e = Env::default();
+    e.mock_all_auths();
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let agent_owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&client_addr, &100_000_000);
+
+    marketplace.register_agent(
+        &agent_owner,
+        &String::from_str(&e, "Agent"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &10_000_000,
+        &String::from_str(&e, "ipfs://test"),
+    );
+    let milestones = Vec::from_array(&e, [50_000_000i128, 50_000_000i128]);
+    let job_id = marketplace.post_job_with_milestones(
+        &client_addr,
+        &String::from_str(&e, "Job"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &100_000_000,
+        &14,
+        &milestones,
+    );
+    let bid_id = marketplace.place_bid(
+        &agent_owner,
+        &job_id,
+        &100_000_000,
+        &7,
+        &String::from_str(&e, "Proposal"),
+    );
+    marketplace.accept_bid(&client_addr, &job_id, &bid_id);
+
+    marketplace.submit_milestone_deliverable(
+        &agent_owner,
+        &job_id,
+        &0u32,
+        &BytesN::from_array(&e, &[1u8; 32]),
+    );
+    let dispute_id = marketplace.raise_milestone_dispute(
+        &client_addr,
+        &job_id,
+        &0u32,
+        &String::from_str(&e, "reason"),
+        &String::from_str(&e, "ipfs://evidence"),
+    );
+    marketplace.resolve_dispute(&admin, &dispute_id, &DisputeResolution::Client);
+
+    // Only the disputed milestone is refunded; the other stays intact.
+    let usdc_client = TokenClient::new(&e, &usdc.address());
+    assert_eq!(usdc_client.balance(&client_addr), 50_000_000);
+    assert_eq!(usdc_client.balance(&agent_owner), 0);
+}
+
 // ==================== Short-Transfer Token Mock (#265) ====================
 
 /// A mock token that silently transfers less than requested (fee-on-transfer

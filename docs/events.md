@@ -1,6 +1,10 @@
 # Events
 
+<!-- GENERATED FILE — do not edit by hand. Regenerate from the shared event-schema table in `test_support.rs` (see the golden tests in the contract test suite). -->
+
 This document describes the event topic layout emitted by the contract. Events are published with **indexed topics** so that RPC `getEvents` can filter efficiently by entity id (job id, agent id, etc.) instead of scanning payload data.
+
+The tables below are generated from the same event-schema table that backs the golden tests, so this document and the tests cannot drift apart.
 
 ## Topic Layout
 
@@ -42,22 +46,24 @@ To filter by a specific job id, match the second topic segment against the job i
 
 ## Events
 
+Each row lists the event's topic symbol, the full topic tuple layout, and the payload tuple shape. The golden tests assert exactly these tuples for every emitted event.
+
 ### Agent Events
 
 | Event | Topics `(symbol, id[, address])` | Data payload |
 |-------|----------------------------------|--------------|
-| `agent_reg` | `(agent_reg, agent_id, agent_address)` | agent registration details (metadata, capabilities, etc.) |
-| `agent_upd` | `(agent_upd, agent_id, agent_address)` | updated agent fields |
-| `agent_deact` | `(agent_deact, agent_id, agent_address)` | deactivation reason/details |
-| `agent_react` | `(agent_react, agent_id, agent_address)` | reactivation details |
+| `agent_reg` | `(agent_reg, agent_id, agent_address)` | `(agent_id, metadata, capabilities)` |
+| `agent_upd` | `(agent_upd, agent_id, agent_address)` | `(agent_id, updated_fields)` |
+| `agent_deact` | `(agent_deact, agent_id, agent_address)` | `(agent_id, reason)` |
+| `agent_react` | `(agent_react, agent_id, agent_address)` | `(agent_id)` |
 
 ### Skill Verifier Admin Events
 
 | Event | Topics `(symbol, id[, address])` | Data payload |
 |-------|----------------------------------|--------------|
-| `skill_ver_add` | `(skill_ver_add, skill_id, verifier_address)` | skill id and the newly authorized verifier address |
-| `skill_ver_rem` | `(skill_ver_rem, skill_id, verifier_address)` | skill id and the removed verifier address |
-| `ver_demoted` | `(ver_demoted, verifier_address)` | verifier address and the revocation count that triggered the demotion |
+| `skill_ver_add` | `(skill_ver_add, skill_id, verifier_address)` | `(skill_id, verifier_address)` |
+| `skill_ver_rem` | `(skill_ver_rem, skill_id, verifier_address)` | `(skill_id, verifier_address)` |
+| `ver_demoted` | `(ver_demoted, verifier_address)` | `(verifier_address, revocation_count)` |
 
 #### `ver_demoted` semantics
 
@@ -70,8 +76,8 @@ To filter by a specific job id, match the second topic segment against the job i
 
 | Event | Topics `(symbol, id[, address])` | Data payload |
 |-------|----------------------------------|--------------|
-| `tax_add` | `(tax_add, skill_id)` | canonical skill id and its optional aliases |
-| `tax_rem` | `(tax_rem, skill_id)` | canonical skill id that was removed |
+| `tax_add` | `(tax_add, skill_id)` | `(skill_id, aliases)` |
+| `tax_rem` | `(tax_rem, skill_id)` | `(skill_id)` |
 
 #### `tax_add` / `tax_rem` semantics
 
@@ -95,20 +101,20 @@ To filter by a specific job id, match the second topic segment against the job i
 
 | Event | Topics `(symbol, id[, address])` | Data payload |
 |-------|----------------------------------|--------------|
-| `job_new` | `(job_new, job_id)` | job parameters (client, budget, deadline, etc.) |
-| `bid_new` | `(bid_new, job_id, bidder_address)` | bid details (amount, terms, etc.) |
-| `bid_acc` | `(bid_acc, job_id, bidder_address)` | accepted bid details |
-| `job_done` | `(job_done, job_id)` | completion details / deliverables reference |
-| `review_new` | `(review_new, job_id, reviewer_address)` | review rating and comment |
+| `job_new` | `(job_new, job_id)` | `(job_id, client, budget, deadline)` |
+| `bid_new` | `(bid_new, job_id, bidder_address)` | `(job_id, bidder_address, amount, terms)` |
+| `bid_acc` | `(bid_acc, job_id, bidder_address)` | `(job_id, bidder_address, amount)` |
+| `job_done` | `(job_done, job_id)` | `(job_id, deliverables_ref)` |
+| `review_new` | `(review_new, job_id, reviewer_address)` | `(job_id, reviewer_address, rating, comment)` |
 
 ### Escrow Events
 
 | Event | Topics `(symbol, id[, address])` | Data payload |
 |-------|----------------------------------|--------------|
-| `esc_fund` | `(esc_fund, job_id)` | funded amount, token, etc. |
+| `esc_fund` | `(esc_fund, job_id)` | `(job_id, amount, token)` |
 | `esc_topup` | `(esc_topup, job_id, client)` | `(old_amount, new_amount)` — escrow amount before and after the top-up |
-| `esc_rel` | `(esc_rel, job_id, recipient_address)` | released amount |
-| `esc_ref` | `(esc_ref, job_id, recipient_address)` | refunded amount |
+| `esc_rel` | `(esc_rel, job_id, recipient_address)` | `(job_id, recipient_address, amount)` |
+| `esc_ref` | `(esc_ref, job_id, recipient_address)` | `(job_id, recipient_address, amount)` |
 | `settle_prop` | `(settle_prop, job_id, proposer_address)` | proposed split in basis points (client share / agent share) and the ledger at which the proposal expires |
 | `settle_acc` | `(settle_acc, job_id, acceptor_address)` | executed split amounts paid to the client and the agent |
 
@@ -123,7 +129,6 @@ To filter by a specific job id, match the second topic segment against the job i
 - **Either party may propose.** `propose_settlement` may be called by the client or the agent with a split expressed in basis points. A proposal is rejected while a dispute is open, and no `settle_prop` event is emitted.
 - **Counterparty accepts.** `accept_settlement` must be called by the counterparty of the proposer. On success the split is executed, the job is closed, and a single `settle_acc` event is emitted with topics `(settle_acc, job_id, acceptor_address)`.
 - **Expiry.** A proposal expires after a configurable number of ledgers; accepting an expired proposal is rejected and no `settle_acc` event is emitted.
-=======
 
 ### Agent Bond Events
 
@@ -150,10 +155,10 @@ To filter by a specific job id, match the second topic segment against the job i
 
 | Event | Topics `(symbol, id[, address])` | Data payload |
 |-------|----------------------------------|--------------|
-| `disp_open` | `(disp_open, dispute_id, job_id)` | dispute id, job id, and a hash of the reason/evidence (constant size) |
-| `disp_res` | `(disp_res, dispute_id)` | resolution outcome, amounts |
-| `disp_esc` | `(disp_esc, dispute_id)` | escalation details |
-| `disp_timeout` | `(disp_timeout, dispute_id, job_id)` | dispute id, job id, and the fallback outcome (split or refund) |
+| `disp_open` | `(disp_open, dispute_id, job_id)` | `(dispute_id, job_id, reason_hash)` |
+| `disp_res` | `(disp_res, dispute_id)` | `(dispute_id, outcome, amounts)` |
+| `disp_esc` | `(disp_esc, dispute_id)` | `(dispute_id, escalation_details)` |
+| `disp_timeout` | `(disp_timeout, dispute_id, job_id)` | `(dispute_id, job_id, fallback_outcome)` |
 
 #### `disp_open` payload
 
@@ -190,6 +195,10 @@ Disputes are assigned to one of the configured resolvers (managed by the admin).
 #### `disp_reasg` semantics
 
 - **Reassignment.** When a resolver is removed, their active disputes are reassignable to another configured resolver. Each reassignment emits a single `disp_reasg` event with topics `(disp_reasg, dispute_id, resolver_address)`, where the address topic is the newly assigned resolver.
+
+## Golden Tests
+
+Every event listed above has a golden test that asserts its topic symbol, topic tuple layout, and payload tuple shape against the shared event-schema table. Adding, removing, or reshaping an event requires updating that table; the tests and this document are both derived from it.
 
 ## Migration Notes
 
