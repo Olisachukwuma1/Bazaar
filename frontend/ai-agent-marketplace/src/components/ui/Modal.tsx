@@ -8,6 +8,10 @@ interface ModalProps {
   description?: string;
   children: React.ReactNode;
   className?: string;
+  /** Accessible name used when no visible `title` is provided. */
+  ariaLabel?: string;
+  /** Optional element (or ref) to focus when the dialog opens instead of the first focusable child. */
+  initialFocusRef?: React.RefObject<HTMLElement | null>;
 }
 
 const FOCUSABLE_SELECTOR = [
@@ -33,6 +37,8 @@ export const Modal: React.FC<ModalProps> = ({
   description,
   children,
   className,
+  ariaLabel,
+  initialFocusRef,
 }) => {
   const dialogRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLElement | null>(null);
@@ -47,6 +53,11 @@ export const Modal: React.FC<ModalProps> = ({
     document.body.style.overflow = 'hidden';
 
     const focusFirst = () => {
+      const preferred = initialFocusRef?.current;
+      if (preferred && dialogRef.current?.contains(preferred)) {
+        preferred.focus();
+        return;
+      }
       const focusable = getFocusable(dialogRef.current);
       (focusable[0] ?? dialogRef.current)?.focus();
     };
@@ -92,7 +103,7 @@ export const Modal: React.FC<ModalProps> = ({
         trigger.focus();
       }
     };
-  }, [isOpen, onClose]);
+  }, [isOpen, onClose, initialFocusRef]);
 
   if (!isOpen) return null;
 
@@ -109,7 +120,7 @@ export const Modal: React.FC<ModalProps> = ({
         aria-modal="true"
         aria-labelledby={title ? titleId : undefined}
         aria-describedby={description ? descriptionId : undefined}
-        aria-label={title ? undefined : 'Dialog'}
+        aria-label={title ? undefined : ariaLabel ?? 'Dialog'}
         tabIndex={-1}
         className={clsx(
           'relative z-10 w-full max-w-lg rounded-xl border bg-card p-6 shadow-2xl transition-all focus:outline-none',

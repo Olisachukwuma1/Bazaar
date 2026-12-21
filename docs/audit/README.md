@@ -17,6 +17,7 @@ auditor and the record of findings through to resolution.
 | Configuration parameters | [README — Configuration](../../README.md#-configuration) |
 | Threat model | [`docs/THREAT_MODEL.md`](../THREAT_MODEL.md) |
 | Resource budgets | [`docs/BUDGETS.md`](../BUDGETS.md) |
+| `require_auth` placement audit (#254) | [`docs/audit/auth-matrix.md`](auth-matrix.md) |
 | Tests | [`contracts/ai-agent-marketplace/src/test.rs`](../../contracts/ai-agent-marketplace/src/test.rs), [`budget_test.rs`](../../contracts/ai-agent-marketplace/src/budget_test.rs) |
 | Deployment procedure | [`scripts/deploy-contract.sh`](../../scripts/deploy-contract.sh), [`scripts/init-contract.sh`](../../scripts/init-contract.sh) |
 

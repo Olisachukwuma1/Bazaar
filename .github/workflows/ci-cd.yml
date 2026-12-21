@@ -24,6 +24,9 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
+  # Maximum allowed size (in bytes) of the optimised contract WASM.
+  # Soroban enforces a 64KB (65536 byte) limit for deployed contracts.
+  WASM_SIZE_BUDGET_BYTES: 65536
 
 jobs:
   # ========== SHELL SCRIPTS ==========
@@ -67,9 +70,20 @@ jobs:
         
       - name: Clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
-        
+
+      - name: Docs
+        run: cargo doc --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+
       - name: Build
-        run: cargo build --target wasm32-unknown-unknown --release
+        run: |
+          cargo build --target wasm32-unknown-unknown --release
+          SIZE=$(wc -c < target/wasm32-unknown-unknown/release/ai_agent_marketplace.wasm)
+          echo "Release WASM size: $((SIZE / 1024)) KB ($SIZE bytes)"
+          if [ "$SIZE" -gt 1000000 ]; then
+            echo "::warning::WASM exceeds 1MB"
+          fi
         
       - name: Test
         run: cargo test --all
@@ -83,62 +97,152 @@ jobs:
           cargo test --all pause
           cargo test --all upgrade
 
+      # Verifier admin negative paths, pause safety controls and TTL expiry
+      # behaviour are release blockers; run them explicitly so a regression
+      # fails CI even if test filtering elsewhere changes.
+      - name: Test skill verifier, set_paused & TTL suites
+        run: |
+          cargo test --all skill_verifier
+          cargo test --all set_paused
+          cargo test --all ttl
+
+      # Regression coverage for the skill-to-agent index staying in sync when
+      # an agent updates its skills (#55) and the end-to-end happy path with
+      # fee accounting (#59). Run explicitly so a regression fails CI even if
+      # test filtering elsewhere changes.
+      - name: Test skill index sync & lifecycle suites
+        run: |
+          cargo test --all update_agent
+          cargo test --all lifecycle
+
       # Fails if any entrypoint exceeds 70% of the mainnet CPU or memory
       # limits (see docs/BUDGETS.md).
       - name: Budget regression check
         run: cargo test --all budget -- --nocapture
 
-  contract-optimize:
-    name: Optimize WASM
+  # ========== FUZZING ==========
+  # Short, time-boxed fuzz run over the money paths (fee math, split
+  # resolution, bid placement). Uses the committed corpus under
+  # contracts/ai-agent-marketplace/fuzz/corpus so regressions are caught
+  # deterministically; each target is bounded to keep CI fast.
+  contract-fuzz:
+    name: Contract Fuzz (money paths)
     needs: contract-check
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: contracts/ai-agent-marketplace
     steps:
       - uses: actions/checkout@v4
-      
-      # Pinned toolchain for a reproducible release build. Keep in sync with
-      # the "Verifying the Deployed Contract" section of the README.
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@1.81.0
+
+      - name: Install Rust nightly
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Cache Cargo
+        uses: actions/cache@v4
         with:
-          target: wasm32-unknown-unknown
-          
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            target/
+          key: ${{ runner.os }}-cargo-fuzz-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      - name: Build fuzz targets
+        run: |
+          cargo fuzz build fee_math
+          cargo fuzz build split_resolution
+          cargo fuzz build bid_placement
+
+      - name: Fuzz fee math
+        run: cargo fuzz run fee_math -- -max_total_time=60
+
+      - name: Fuzz split resolution
+        run: cargo fuzz run split_resolution -- -max_total_time=60
+
+      - name: Fuzz bid placement
+        run: cargo fuzz run bid_placement -- -max_total_time=60
+
+      - name: Upload fuzz artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: contracts/ai-agent-marketplace/fuzz/artifacts/
+          retention-days: 7
+
+  contract-optimize:
+    name: Optimize WASM
+    needs: contract-check
+    runs-on: ubuntu-latest
+    # Pinned container image + pinned Rust 1.81.0 toolchain + `--locked` build
+    # + pinned binaryen version_115 make the optimized WASM byte-for-byte
+    # reproducible. Keep in sync with the "Verifying the Deployed Contract"
+    # section of the README.
+    container: rust:1.81.0-bookworm
+    defaults:
+      run:
+        working-directory: contracts/ai-agent-marketplace
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust target
+        run: rustup target add wasm32-unknown-unknown
+
       - name: Build release
         run: |
-          RUSTFLAGS="-D warnings --remap-path-prefix=$HOME/.cargo=/cargo --remap-path-prefix=$GITHUB_WORKSPACE=/build" cargo build --locked --target wasm32-unknown-unknown --release
-        
+          RUSTFLAGS="-D warnings --remap-path-prefix=$HOME/.cargo=/cargo --remap-path-prefix=$GITHUB_WORKSPACE=/build" \
+            cargo build --locked --target wasm32-unknown-unknown --release
+
       - name: Install wasm-opt
         run: |
-          curl -L https://github.com/WebAssembly/binaryen/releases/download/version_115/binaryen-version_115-x86_64-linux.tar.gz | tar -xz
+          curl -sSL https://github.com/WebAssembly/binaryen/releases/download/version_115/binaryen-version_115-x86_64-linux.tar.gz | tar -xz
           echo "$(pwd)/binaryen/bin" >> $GITHUB_PATH
-          
+
       - name: Optimize WASM
         run: |
           wasm-opt -Oz \
             target/wasm32-unknown-unknown/release/ai_agent_marketplace.wasm \
             -o target/wasm32-unknown-unknown/release/ai_agent_marketplace.opt.wasm
 
-      - name: Compute WASM hash
-        run: |
-          cd target/wasm32-unknown-unknown/release
-          sha256sum ai_agent_marketplace.opt.wasm | tee ai_agent_marketplace.opt.wasm.sha256
-            
-      - name: Check size
-        run: |
-          SIZE=$(wc -c < target/wasm32-unknown-unknown/release/ai_agent_marketplace.opt.wasm)
-          echo "WASM size: $((SIZE / 1024)) KB"
-          if [ $SIZE -gt 1000000 ]; then
-            echo "::warning::WASM exceeds 1MB"
-          fi
-          
       # deploy-contract.sh verifies mainnet builds against this hash
       # (EXPECTED_WASM_HASH).
-      - name: Record WASM hash
+      - name: Compute WASM hash
+        id: wasm
         run: |
           cd target/wasm32-unknown-unknown/release
           sha256sum ai_agent_marketplace.opt.wasm | tee ai_agent_marketplace.opt.wasm.sha256
+          echo "sha256=$(cut -d' ' -f1 ai_agent_marketplace.opt.wasm.sha256)" >> $GITHUB_OUTPUT
+
+      - name: Check size against budget
+        env:
+          WASM_PATH: target/wasm32-unknown-unknown/release/ai_agent_marketplace.opt.wasm
+          BUDGET: ${{ env.WASM_SIZE_BUDGET_BYTES }}
+        run: |
+          SIZE=$(wc -c < "$WASM_PATH")
+          BUDGET=${BUDGET:-65536}
+          PCT=$(( SIZE * 100 / BUDGET ))
+          echo "WASM size: ${SIZE} bytes ($((SIZE / 1024)) KB), budget: ${BUDGET} bytes ($((BUDGET / 1024)) KB), used: ${PCT}%"
+          {
+            echo "### Contract WASM size"
+            echo ""
+            echo "| Metric | Value |"
+            echo "| --- | --- |"
+            echo "| Optimised WASM size | ${SIZE} bytes ($((SIZE / 1024)) KB) |"
+            echo "| Budget | ${BUDGET} bytes ($((BUDGET / 1024)) KB) |"
+            echo "| Budget used | ${PCT}% |"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$SIZE" -gt "$BUDGET" ]; then
+            echo "::error::WASM size ${SIZE} bytes exceeds budget of ${BUDGET} bytes"
+            echo "**FAILED:** WASM exceeds the configured size budget." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "WASM size is within the configured budget."
 
       - name: Upload WASM artifact
         uses: actions/upload-artifact@v4
@@ -148,6 +252,22 @@ jobs:
             contracts/ai-agent-marketplace/target/wasm32-unknown-unknown/release/ai_agent_marketplace.opt.wasm
             contracts/ai-agent-marketplace/target/wasm32-unknown-unknown/release/ai_agent_marketplace.opt.wasm.sha256
           retention-days: 7
+
+      # Attach the optimized WASM and its SHA-256 to the GitHub Release for
+      # tag pushes so users can verify deployed bytecode against tagged source.
+      - name: Publish WASM hash to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v1
+        with:
+          body: |
+            **Contract WASM SHA-256:** `${{ steps.wasm.outputs.sha256 }}`
+
+            Built in CI with Rust 1.81.0 and binaryen version_115. See the README section "Verifying the Deployed Contract" to reproduce and compare against the on-chain contract.
+          files: |
+            contracts/ai-agent-marketplace/target/wasm32-unknown-unknown/release/ai_agent_marketplace.opt.wasm
+            contracts/ai-agent-marketplace/target/wasm32-unknown-unknown/release/ai_agent_marketplace.opt.wasm.sha256
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   # ========== FRONTEND ==========
   frontend-lint:
@@ -171,6 +291,9 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
         
+      - name: Accessibility regressions
+        run: pnpm exec vitest run src/components/ui/Button.a11y.test.tsx src/pages/Landing.a11y.test.tsx
+
       - name: TypeCheck
         run: pnpm tsc --noEmit
         

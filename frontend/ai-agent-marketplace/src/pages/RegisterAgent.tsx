@@ -63,6 +63,11 @@ const registerAgentSchema = z.object({
       (v) => !v || metadataUriSchema.safeParse(v).success,
       'Must be a valid ipfs:// or https:// URI',
     ),
+  // #295: explicit consent to Terms of Service and Privacy Policy is required
+  // before any profile data is published on-chain / to IPFS.
+  agreeToTerms: z.boolean().refine((v) => v === true, {
+    message: 'You must agree to the Terms of Service and Privacy Policy to register',
+  }),
 });
 
 type RegisterAgentForm = z.infer<typeof registerAgentSchema>;
@@ -75,7 +80,7 @@ type UploadMode = 'json-editor' | 'file-upload' | 'manual-url';
 
 export const RegisterAgent: React.FC = () => {
   const navigate = useNavigate();
-  const { publicKey, isConnected, signTransaction } = useWallet();
+  const { publicKey, isConnected, signTransaction, networkMismatch } = useWallet();
   const { getContractClient } = useStellar();
   const queryClient = useQueryClient();
 
@@ -112,6 +117,7 @@ export const RegisterAgent: React.FC = () => {
       pricePerTask: 50,
       portfolioLinks: '',
       metadataUri: '',
+      agreeToTerms: false,
     },
   });
 
@@ -254,6 +260,10 @@ export const RegisterAgent: React.FC = () => {
     }
     if (selectedSkills.length === 0) {
       notify.error('Please select at least one skill');
+      return;
+    }
+    if (!data.agreeToTerms) {
+      notify.error('Please agree to the Terms of Service and Privacy Policy to continue');
       return;
     }
 
@@ -853,64 +863,31 @@ export const RegisterAgent: React.FC = () => {
             </CardContent>
           </Card>
 
-          {/* ── Submit ── */}
-          <div className="flex gap-4 justify-end">
-            <Link to="/marketplace">
-              <Button type="button" variant="outline">
-                Cancel
-              </Button>
-            </Link>
-            <Button
-              type="submit"
-              className="w-full md:w-auto"
-              disabled={isSubmitting || isUploading || isPinning}
-              isLoading={isSubmitting}
-            >
-              <Send className="h-4 w-4 mr-2" />
-              Register Agent
-            </Button>
-          </div>
-        </form>
-      </main>
-    </div>
-  );
-};
-
-// ── Sub-components ────────────────────────────────────────────────────────────
-
-function Benefit({
-  icon: Icon,
-  title,
-  desc,
-}: {
-  icon: React.ComponentType<{ className?: string }>;
-  title: string;
-  desc: string;
-}) {
-  return (
-    <div className="flex items-start gap-3 p-4 bg-background rounded-lg border">
-      <div className="p-2 bg-primary/10 rounded-lg">
-        <Icon className="h-5 w-5 text-primary" />
-      </div>
-      <div>
-        <h4 className="font-medium">{title}</h4>
-        <p className="text-sm text-muted-foreground">{desc}</p>
-      </div>
-    </div>
-  );
-}
-
-function getSkillColor(skill: string): string {
-  const colors = [
-    'bg-primary/10 text-primary',
-    'bg-stellar/10 text-stellar',
-    'bg-green-500/10 text-green-500',
-    'bg-orange-500/10 text-orange-500',
-    'bg-pink-500/10 text-pink-500',
-    'bg-cyan-500/10 text-cyan-500',
-  ];
-  const hash = skill.split('').reduce((acc, char) => acc + char.charCodeAt(0), 0);
-  return colors[hash % colors.length];
-}
-
-export { getSkillColor };
+          {/* ── Terms & Privacy consent (#295) ── */}
+          <Card>
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2">
+                <Shield className="h-5 w-5" />
+                Terms &amp; Privacy
+              </CardTitle>
+              <CardDescription>
+                Registration publishes your profile data on-chain and to IPFS. Please review and
+                accept the terms before continuing.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              <label
+                htmlFor="agreeToTerms"
+                className={clsx(
+                  'flex items-start gap-3 p-4 rounded-lg border cursor-pointer transition-colors',
+                  errors.agreeToTerms
+                    ? 'border-destructive/50 bg-destructive/5'
+                    : 'border-border hover:bg-muted/50',
+                )}
+              >
+                <input
+                  id="agreeToTerms"
+                  type="checkbox"
+                  className="mt-0.5 h-4 w-4 rounded border-border accent-primary cursor-pointer"
+                  {...register('agreeToTerms')}
+                  aria-invalid={

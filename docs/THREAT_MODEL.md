@@ -47,11 +47,14 @@ withdraw or sweep entrypoint for the admin.
 | `resolve_dispute_fallback` | Client or agent, after `dispute_deadline` | Contract → fee recipient: dispute fee; remainder split `DISPUTE_FALLBACK_AGENT_PCT` / rest |
 | `reclaim_expired_escrow` | Client, after `escrow_expiry_days` | Contract → client: `escrow.amount` |
 | `reclaim_escrow` | Client, after the job deadline with no delivery | Contract → client: `escrow.amount` |
+| `expire_job` | Anyone, after the job deadline for an `Open` job | Contract → client: any pre-funded amount; optional small keeper reward paid from fees |
 | `claim_funds` | Recorded recipient | Contract → recipient: the claimable amount |
 
 Each flow requires `require_auth()` from the caller and checks the escrow
 status (`Funded` or `Disputed`) before transferring, so a given escrow can only
-be paid out once.
+be paid out once. `expire_job` is permissionless but idempotent: it moves the
+job out of `Open` and refunds any pre-funded amount, so a second call is a
+no-op and cannot pay the keeper reward twice.
 
 ## 4. Admin capabilities
 
@@ -98,6 +101,7 @@ disputes can still be raised and resolved.
 | `reclaim_expired_escrow` | **Allowed** | Refund path |
 | `claim_funds` | **Allowed** | Payout of recorded claimable balances |
 | `cancel_job` | **Allowed** | Refund path for open jobs |
+| `expire_job` | **Allowed** | Permissionless cleanup/refund path for expired open jobs |
 
 Read-only getters and `bump_ttl` are always callable. The matrix is enforced by
 `ensure_not_paused` on the blocked entrypoints only and is covered by a
@@ -132,6 +136,9 @@ Each threat is marked **Mitigated** or **Accepted risk**.
 | C3 | Client calls `reclaim_expired_escrow` after `escrow_expiry_days` on an unapproved delivery | Mitigated | Agent raises a dispute before expiry, which moves the escrow to `Disputed` so reclaim fails (`EscrowNotFunded`). |
 | C4 | Client cancels after accepting a bid | Mitigated | `cancel_job` requires `JobStatus::Open`. |
 | C5 | Client posts jobs it cannot fund | Mitigated | Funds are pulled in `accept_bid`; if the transfer fails the whole call reverts. |
+| C6 | Client abandons an open job and leaves funds stuck | Mitigated | Anyone can call `expire_job` after the deadline; the pre-funded amount is refunded to the client and the job is closed. |
+| C7 | Anyone calls `expire_job` repeatedly to drain the keeper reward | Mitigated | `expire_job` is idempotent: the job must still be `Open`, and the first call transitions it out of `Open`, so subsequent calls revert/no-op and the keeper reward is paid at most once. |
+| C8 | Keeper reward is abused to extract more than the configured fee | Mitigated | The reward is a small, config-bounded amount paid only from platform fees, never from escrow principal; the client's refund is unaffected. |
 
 ### 5.3 Dishonest agent
 
@@ -166,6 +173,7 @@ Each threat is marked **Mitigated** or **Accepted risk**.
 | P8 | Denylisted (sanctioned) addresses transacting | Mitigated | Denylisted addresses cannot post jobs or bid. Off-chain screening is covered in the compliance section of the README. |
 | P9 | Off-chain evidence or deliverables tampered with | Mitigated | `deliverable_hash` is stored on-chain; evidence URIs should point to content-addressed (IPFS) data. |
 | P10 | User wallet compromise | Accepted risk | Out of scope for the contract; the frontend never handles private keys (Freighter signing). |
+| P11 | Expired open jobs sit in storage forever | Mitigated | `expire_job(job_id)` is callable by anyone after the job deadline for `Open` jobs, refunding any pre-funded amount to the client and optionally paying a small keeper reward from fees. It is idempotent and allowed while paused. |
 
 ### 5.6 Reputation policy
 

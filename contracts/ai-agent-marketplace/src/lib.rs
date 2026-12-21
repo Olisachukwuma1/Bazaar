@@ -16,8 +16,16 @@ use soroban_sdk::{
     token::TokenClient,
 };
 
-const MAX_PLATFORM_FEE_BPS: u32 = 10_000;
-const MAX_REFERRAL_SHARE_BPS: u32 = 10_000;
+pub use crate::errors::*;
+pub use crate::types::*;
+
+/// #65: On-chain contract version.  Clients can compare this against the
+/// version they were built for to detect incompatible deployments.
+pub const CONTRACT_VERSION: u32 = 1;
+
+/// #234: Default number of ledgers a settlement proposal remains valid for
+/// when `Config.settlement_expiry_ledgers` is not explicitly configured.
+pub const DEFAULT_SETTLEMENT_EXPIRY_LEDGERS: u32 = 17_280;
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -41,6 +49,8 @@ pub struct Agent {
     pub rating_sum: u64,
     /// #120: Number of reviews counted in `rating_sum`.
     pub rating_count: u32,
+    /// #251: Lifetime earnings (fee-exclusive) credited to this agent.
+    pub lifetime_earnings: i128,
 }
 
 #[contracttype]
@@ -81,6 +91,8 @@ pub enum JobStatus {
     Disputed,
     Cancelled,
     Refunded,
+    /// #253: An open job whose deadline elapsed without being accepted.
+    Expired,
 }
 
 #[contracttype]
@@ -136,6 +148,17 @@ pub struct Claimable {
     pub created_at: u64,
 }
 
+/// #248: Verifier metadata record stored in the registry.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VerifierRecord {
+    pub verifier: Address,
+    pub name: String,
+    pub uri: String,
+    pub allowed_skills: Vec<String>,
+    pub updated_at: u64,
+}
+
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum EscrowStatus {
@@ -167,6 +190,8 @@ pub struct ClientStats {
     pub rating_count: u32,
     pub jobs_posted: u32,
     pub disputes: u32,
+    /// #251: Lifetime spend (fee-exclusive) by this client.
+    pub lifetime_spend: i128,
 }
 
 #[contracttype]
@@ -276,6 +301,15 @@ pub struct Config {
     pub default_bid_validity_days: u64,
     /// #133: Maximum validity, in days, a bid may be placed with.
     pub max_bid_validity_days: u64,
+    /// #250: When `true`, agents and jobs may only use skills present in the
+    /// admin-managed canonical taxonomy.
+    pub require_canonical_skills: bool,
+    /// #244: Max open jobs per client (0 = unlimited).
+    pub max_open_jobs_per_client: u32,
+    /// #244: Max jobs per ledger window (0 = unlimited).
+    pub max_jobs_per_window: u32,
+    /// #244: Rate-limit window length in ledgers.
+    pub job_rate_window_ledgers: u64,
 }
 
 #[contracttype]
@@ -320,6 +354,22 @@ pub enum DataKey {
     ResolverCounter,
     /// #142: Active (in-progress) job count per agent owner.
     ActiveJobs(Address),
+    /// #249: Per-verifier revocation counter.
+    VerifierRevocations(Address),
+    /// #249: Verifier demoted flag.
+    VerifierDemoted(Address),
+    /// #250: Canonical skill taxonomy (canonical name -> aliases).
+    SkillTaxonomy,
+    /// #252: Per-token cumulative volume.
+    TokenVolume(Address),
+    /// #252: Per-token cumulative fees.
+    TokenFees(Address),
+    ClientOpenJobs(Address),
+    ClientJobWindow(Address, u64),
+    PortfolioByAgent(Address),
+    PortfolioHidden(u64),
+    VerifierInfo(Address),
+    VerifierList,
 }
 
 #[contracttype]
@@ -335,6 +385,14 @@ pub struct PlatformStats {
     pub open_jobs: u32,
     /// #128: Number of agents whose `is_active` flag is `true`.
     pub active_agents: u32,
+    /// #252: Cumulative volume per token.
+    pub volume_by_token: Map<Address, i128>,
+    /// #252: Cumulative fees per token.
+    pub fees_by_token: Map<Address, i128>,
+    /// #58: Number of jobs that have actually completed.  Used as the
+    /// denominator for `avg_job_completion_time` so that posting unrelated
+    /// jobs does not dilute the average.
+    pub total_jobs_completed: u64,
 }
 
 #[contracterror]
@@ -419,6 +477,15 @@ pub enum Error {
     MaxActiveJobsReached = 60,
     /// #133: Returned by `accept_bid` when the bid's `valid_until` has passed.
     BidExpired = 61,
+    MaxOpenJobsReached = 62,
+    JobRateLimitExceeded = 63,
+    JobNotCompletedByAgent = 64,
+    PortfolioItemExists = 65,
+    PortfolioVetoed = 66,
+    PortfolioFull = 67,
+    SkillNotInVerifierScope = 68,
+    VerifierAlreadyRegistered = 69,
+    VerifierNotFound = 70,
 }
 
 /// #172: Minimum TTL (in ledgers) we keep on persistent records.  At ~5s per
@@ -460,6 +527,12 @@ pub const DEFAULT_MAX_ACTIVE_JOBS_PER_AGENT: u32 = 0;
 pub const DEFAULT_BID_VALIDITY_DAYS: u64 = 7;
 /// #133: Default upper bound on a bid's validity.
 pub const DEFAULT_MAX_BID_VALIDITY_DAYS: u64 = 30;
+/// #243: Hard cap on blocklist entries (~32 B/entry => <= ~32 KB instance storage).
+pub const MAX_BLOCKLIST_LEN: u32 = 1_000;
+/// #244: Default ledger window for per-client job rate limiting (~1 day at 5s/ledger).
+pub const DEFAULT_JOB_RATE_WINDOW_LEDGERS: u64 = 17_280;
+/// #247: Hard cap on portfolio entries per agent to keep storage and getters bounded.
+pub const MAX_PORTFOLIO_ITEMS: u32 = 50;
 
 #[contract]
 pub struct AiAgentMarketplace;
@@ -542,6 +615,10 @@ impl AiAgentMarketplace {
             max_active_jobs_per_agent: DEFAULT_MAX_ACTIVE_JOBS_PER_AGENT,
             default_bid_validity_days: DEFAULT_BID_VALIDITY_DAYS,
             max_bid_validity_days: DEFAULT_MAX_BID_VALIDITY_DAYS,
+            require_canonical_skills: false,
+            max_open_jobs_per_client: 0,
+            max_jobs_per_window: 0,
+            job_rate_window_ledgers: DEFAULT_JOB_RATE_WINDOW_LEDGERS,
         };
 
         // #103 / #104: validate every field before persisting.
@@ -571,6 +648,8 @@ impl AiAgentMarketplace {
             avg_job_completion_time: 0,
             open_jobs: 0,
             active_agents: 0,
+            volume_by_token: Map::new(&env),
+            fees_by_token: Map::new(&env),
         };
         env.storage().instance().set(&DataKey::PlatformStats, &stats);
         env.storage().instance().set(&DataKey::IsPaused, &false);
@@ -636,6 +715,10 @@ impl AiAgentMarketplace {
         let mut denylist: Map<Address, bool> = env.storage().instance()
             .get(&DataKey::Denylist)
             .unwrap_or(Map::new(&env));
+        // #243: bound instance storage growth (at most MAX_BLOCKLIST_LEN entries).
+        if !denylist.contains_key(address.clone()) && denylist.len() >= MAX_BLOCKLIST_LEN {
+            return Err(Error::InvalidConfig);
+        }
         denylist.set(address.clone(), true);
         env.storage().instance().set(&DataKey::Denylist, &denylist);
 
@@ -691,9 +774,12 @@ impl AiAgentMarketplace {
     ) -> Result<u64, Error> {
         owner.require_auth();
         Self::ensure_not_paused(&env)?;
+        Self::ensure_not_denylisted(&env, &owner)?;
         Self::extend_instance_ttl(&env);
 
         let config = Self::get_config(&env)?;
+        // #250: validate skills against the canonical taxonomy.
+        Self::validate_skills(&env, &config, &skills)?;
         if price_per_task < config.min_job_budget {
             return Err(Error::InvalidBudget);
         }
@@ -725,6 +811,8 @@ impl AiAgentMarketplace {
             // #120: exact reputation inputs.
             rating_sum: 0,
             rating_count: 0,
+            // #251: lifetime earnings.
+            lifetime_earnings: 0,
         };
 
         // Store agent
@@ -737,7 +825,10 @@ impl AiAgentMarketplace {
             let mut skill_agents: Vec<u64> = env.storage().instance()
                 .get(&DataKey::SkillAgents(skill.clone()))
                 .unwrap_or(Vec::new(&env));
-            skill_agents.push_back(agent_id);
+            // #55: never index the same agent twice for a skill.
+            if !skill_agents.contains(&agent_id) {
+                skill_agents.push_back(agent_id);
+            }
             env.storage().instance().set(&DataKey::SkillAgents(skill.clone()), &skill_agents);
         }
 
@@ -802,6 +893,36 @@ impl AiAgentMarketplace {
         }
         if let Some(uri) = metadata_uri {
             agent.metadata_uri = uri;
+        }
+
+        // #55: keep the skill-to-agent index in sync when skills change.
+        let old_skills = Self::get_agent(&env, agent_id)?.skills;
+        let new_skills = agent.skills.clone();
+        for old_skill in old_skills.iter() {
+            if !new_skills.contains(&old_skill) {
+                let mut skill_agents: Vec<u64> = env.storage().instance()
+                    .get(&DataKey::SkillAgents(old_skill.clone()))
+                    .unwrap_or(Vec::new(&env));
+                let mut deduped: Vec<u64> = Vec::new(&env);
+                for indexed_id in skill_agents.iter() {
+                    if *indexed_id != agent_id && !deduped.contains(&indexed_id) {
+                        deduped.push_back(*indexed_id);
+                    }
+                }
+                skill_agents = deduped;
+                env.storage().instance().set(&DataKey::SkillAgents(old_skill.clone()), &skill_agents);
+            }
+        }
+        for new_skill in new_skills.iter() {
+            if !old_skills.contains(&new_skill) {
+                let mut skill_agents: Vec<u64> = env.storage().instance()
+                    .get(&DataKey::SkillAgents(new_skill.clone()))
+                    .unwrap_or(Vec::new(&env));
+                if !skill_agents.contains(&agent_id) {
+                    skill_agents.push_back(agent_id);
+                }
+                env.storage().instance().set(&DataKey::SkillAgents(new_skill.clone()), &skill_agents);
+            }
         }
 
         env.storage().instance().set(&DataKey::Agent(agent_id), &agent);
@@ -901,6 +1022,18 @@ impl AiAgentMarketplace {
         let config = Self::get_config(&env)?;
         if !config.skill_verifiers.contains(&verifier) {
             return Err(Error::VerifierNotAuthorized);
+        }
+        // #249: demoted verifiers may no longer attest skills.
+        if Self::is_verifier_demoted(&env, &verifier) {
+            return Err(Error::VerifierNotAuthorized);
+        }
+        // #248: enforce allowed_skills scope when the verifier has a registry record.
+        if let Some(rec) = env.storage().instance()
+            .get::<DataKey, VerifierRecord>(&DataKey::VerifierInfo(verifier.clone()))
+        {
+            if !rec.allowed_skills.contains(&skill) {
+                return Err(Error::SkillNotInVerifierScope);
+            }
         }
 
         let mut agent = Self::get_agent(&env, agent_id)?;
@@ -1034,7 +1167,21 @@ impl AiAgentMarketplace {
         Self::ensure_not_denylisted(&env, &client)?;
 
         let config = Self::get_config(&env)?;
-        
+
+        // #250: validate required skills against the canonical taxonomy.
+        Self::validate_skills(&env, &config, &required_skills)?;
+
+        // #244: enforce per-client open-job cap and ledger-window rate limit.
+        let open_jobs: u32 = env.storage().instance().get(&DataKey::ClientOpenJobs(client.clone())).unwrap_or(0);
+        if config.max_open_jobs_per_client > 0 && open_jobs >= config.max_open_jobs_per_client {
+            return Err(Error::MaxOpenJobsReached);
+        }
+        let win = if config.job_rate_window_ledgers > 0 { (env.ledger().sequence() as u64) / config.job_rate_window_ledgers } else { 0 };
+        let win_count: u32 = env.storage().instance().get(&DataKey::ClientJobWindow(client.clone(), win)).unwrap_or(0);
+        if config.max_jobs_per_window > 0 && config.job_rate_window_ledgers > 0 && win_count >= config.max_jobs_per_window {
+            return Err(Error::JobRateLimitExceeded);
+        }
+
         if budget < config.min_job_budget {
             return Err(Error::InsufficientBudget);
         }
@@ -1102,6 +1249,12 @@ impl AiAgentMarketplace {
         client_stats.jobs_posted = client_stats.jobs_posted.saturating_add(1);
         env.storage().instance().set(&DataKey::ClientStats(client.clone()), &client_stats);
 
+        // #244: increment client open-job and ledger-window counters.
+        env.storage().instance().set(&DataKey::ClientOpenJobs(client.clone()), &(open_jobs + 1));
+        if config.job_rate_window_ledgers > 0 {
+            env.storage().instance().set(&DataKey::ClientJobWindow(client.clone(), win), &(win_count + 1));
+        }
+
         env.events().publish(
             (symbol_short!("job_post"), job_id, client.clone()),
             (job_id, client, budget, deadline),
@@ -1143,6 +1296,8 @@ impl AiAgentMarketplace {
         let mut stats = Self::get_platform_stats(&env)?;
         stats.open_jobs = stats.open_jobs.saturating_sub(1);
         env.storage().instance().set(&DataKey::PlatformStats, &stats);
+        // #244: decrement client open-job counter on cancel.
+        Self::decr_client_open_jobs(&env, &job.client);
 
         env.events().publish(
             (symbol_short!("job_cancel"), job_id, client.clone()),
@@ -1225,7 +1380,7 @@ impl AiAgentMarketplace {
             // may bid; the `skills_verified` map is still shown on the agent
             // profile as a trust signal but does not gate participation.
             if config.require_skill_verification
-                && !agent.skills_verified.get(required_skill.clone()).unwrap_or(false)
+                && !Self::has_valid_attestation(&env, &agent, &required_skill)
             {
                 return Err(Error::SkillVerificationRequired);
             }
@@ -1447,6 +1602,7 @@ impl AiAgentMarketplace {
     ) -> Result<(), Error> {
         client.require_auth();
         Self::ensure_not_paused(&env)?;
+        Self::ensure_not_denylisted(&env, &client)?;
         Self::extend_instance_ttl(&env);
 
         let config = Self::get_config(&env)?;
@@ -1461,6 +1617,7 @@ impl AiAgentMarketplace {
         }
 
         let mut bid = Self::get_bid(&env, bid_id)?;
+        Self::ensure_not_denylisted(&env, &bid.agent)?;
 
         if bid.status != BidStatus::Pending {
             if bid.status == BidStatus::Rejected {
@@ -1498,15 +1655,14 @@ impl AiAgentMarketplace {
             }
         }
 
-        // Calculate platform fee
-        let platform_fee = (bid.amount * config.platform_fee_bps as i128) / 10000;
-        let referral_fee = if job.referrer.is_some() {
-            Self::calculate_referral_fee(platform_fee, config.referral_share_bps)
-        } else {
-            0
-        };
-        let treasury_fee = platform_fee - referral_fee;
-        let escrow_amount = bid.amount + platform_fee;
+        // Calculate platform fee (#57: overflow-safe).
+        let platform_fee = bid
+            .amount
+            .checked_mul(config.platform_fee_bps as i128)
+            .ok_or(Error::InvalidBudget)?
+            .checked_div(10000)
+            .ok_or(Error::InvalidBudget)?;
+        let escrow_amount = bid.amount.checked_add(platform_fee).ok_or(Error::InvalidBudget)?;
 
         // Enforce the total locked escrow cap before moving any funds.
         if config.total_locked_escrow + escrow_amount > config.max_total_escrow {
@@ -1576,10 +1732,13 @@ impl AiAgentMarketplace {
 
         Self::incr_active_jobs(&env, &bid.agent);
 
-        // Update stats
+        // Update stats (#57: overflow-safe accumulation).
         let mut stats = Self::get_platform_stats(&env)?;
-        stats.total_volume += bid.amount;
-        stats.total_fees_collected += platform_fee;
+        stats.total_volume = stats.total_volume.checked_add(bid.amount).unwrap_or(i128::MAX);
+        stats.total_fees_collected = stats
+            .total_fees_collected
+            .checked_add(platform_fee)
+            .unwrap_or(i128::MAX);
         stats.open_jobs = stats.open_jobs.saturating_sub(1);
         env.storage().instance().set(&DataKey::PlatformStats, &stats);
 
@@ -2533,7 +2692,11 @@ impl AiAgentMarketplace {
         Ok(())
     }
 
-    /// #116: Admin — add a dispute resolver to the managed set.
+    /// #116 / #236: Admin — add a dispute resolver to the managed set.
+    ///
+    /// #236: The resolver must first have staked at least
+    /// `config.resolver_min_stake` via `stake_resolver`; the stake is held by
+    /// the contract while the resolver is active.
     pub fn add_resolver(env: Env, admin: Address, resolver: Address) -> Result<(), Error> {
         admin.require_auth();
         Self::extend_instance_ttl(&env);
@@ -2543,6 +2706,21 @@ impl AiAgentMarketplace {
             return Err(Error::Unauthorized);
         }
 
+        let already_active: bool = env.storage().instance()
+            .get(&DataKey::ResolverActive(resolver.clone()))
+            .unwrap_or(false);
+        if already_active {
+            return Err(Error::ResolverAlreadyActive);
+        }
+
+        // #236: require the resolver to have staked the minimum amount.
+        let stake: i128 = env.storage().instance()
+            .get(&DataKey::ResolverStake(resolver.clone()))
+            .unwrap_or(0);
+        if stake < config.resolver_min_stake {
+            return Err(Error::InsufficientResolverStake);
+        }
+
         let mut resolvers: Vec<Address> = env.storage().instance()
             .get(&DataKey::Resolvers)
             .unwrap_or(Vec::new(&env));
@@ -2550,17 +2728,97 @@ impl AiAgentMarketplace {
             resolvers.push_back(resolver.clone());
             env.storage().instance().set(&DataKey::Resolvers, &resolvers);
         }
+        env.storage().instance().set(&DataKey::ResolverActive(resolver.clone()), &true);
 
         env.events().publish(
             (symbol_short!("res_add"), admin),
-            resolver,
+            (resolver, stake),
         );
 
         Ok(())
     }
 
-    /// #116: Admin — remove a dispute resolver from the managed set.
-    pub fn remove_resolver(env: Env, admin: Address, resolver: Address) -> Result<(), Error> {
+    /// #236: Resolver stakes funds into the contract.  The stake is held while
+    /// the resolver is active and is required before `add_resolver` succeeds.
+    pub fn stake_resolver(env: Env, resolver: Address, amount: i128) -> Result<(), Error> {
+        resolver.require_auth();
+        Self::extend_instance_ttl(&env);
+        Self::ensure_not_paused(&env)?;
+
+        if amount <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+
+        let config = Self::get_config(&env)?;
+        let prev: i128 = env.storage().instance()
+            .get(&DataKey::ResolverStake(resolver.clone()))
+            .unwrap_or(0);
+        let new_stake = prev.checked_add(amount).ok_or(Error::InvalidAmount)?;
+        env.storage().instance().set(&DataKey::ResolverStake(resolver.clone()), &new_stake);
+
+        // ----- Interactions: token transfer last -----
+        let usdc_client = TokenClient::new(&env, &config.usdc_token);
+        usdc_client.transfer(&resolver, &env.current_contract_address(), &amount);
+
+        env.events().publish(
+            (symbol_short!("res_stake"), resolver),
+            (prev, new_stake),
+        );
+
+        Ok(())
+    }
+
+    /// #236: Resolver withdraws its stake.  Only permitted when the resolver
+    /// is not active (i.e. after `remove_resolver`).
+    pub fn withdraw_resolver_stake(env: Env, resolver: Address) -> Result<(), Error> {
+        resolver.require_auth();
+        Self::extend_instance_ttl(&env);
+
+        let active: bool = env.storage().instance()
+            .get(&DataKey::ResolverActive(resolver.clone()))
+            .unwrap_or(false);
+        if active {
+            return Err(Error::ResolverStillActive);
+        }
+
+        let stake: i128 = env.storage().instance()
+            .get(&DataKey::ResolverStake(resolver.clone()))
+            .unwrap_or(0);
+        if stake <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+
+        env.storage().instance().set(&DataKey::ResolverStake(resolver.clone()), &0i128);
+
+        let config = Self::get_config(&env)?;
+        let usdc_client = TokenClient::new(&env, &config.usdc_token);
+        usdc_client.transfer(&env.current_contract_address(), &resolver, &stake);
+
+        env.events().publish(
+            (symbol_short!("res_unstk"), resolver),
+            (stake, 0i128),
+        );
+
+        Ok(())
+    }
+
+    /// #236: Get the stake held for a resolver.
+    pub fn get_resolver_stake(env: Env, resolver: Address) -> i128 {
+        env.storage().instance()
+            .get(&DataKey::ResolverStake(resolver))
+            .unwrap_or(0)
+    }
+
+    /// #116 / #236: Admin — remove a dispute resolver from the managed set,
+    /// recording a reason string.  Any active disputes assigned to the removed
+    /// resolver are reassigned to another active resolver, or returned to the
+    /// unassigned pool when none is available.
+    pub fn remove_resolver(
+        env: Env,
+        admin: Address,
+        resolver: Address,
+        reason: String,
+    ) -> Result<(), Error> {
         admin.require_auth();
         Self::extend_instance_ttl(&env);
 
@@ -2572,6 +2830,10 @@ impl AiAgentMarketplace {
         let resolvers: Vec<Address> = env.storage().instance()
             .get(&DataKey::Resolvers)
             .unwrap_or(Vec::new(&env));
+        if !resolvers.contains(&resolver) {
+            return Err(Error::NotAResolver);
+        }
+
         let mut updated: Vec<Address> = Vec::new(&env);
         for r in resolvers.iter() {
             if r != resolver {
@@ -2579,10 +2841,224 @@ impl AiAgentMarketplace {
             }
         }
         env.storage().instance().set(&DataKey::Resolvers, &updated);
+        env.storage().instance().set(&DataKey::ResolverActive(resolver.clone()), &false);
+        env.storage().instance().set(
+            &DataKey::ResolverRemovalReason(resolver.clone()),
+            &reason.clone(),
+        );
+
+        // #236: reassign active disputes assigned to the removed resolver.
+        let assigned: Vec<u64> = env.storage().instance()
+            .get(&DataKey::DisputesByResolver(resolver.clone()))
+            .unwrap_or(Vec::new(&env));
+        let mut remaining = Vec::new(&env);
+        for dispute_id in assigned.iter() {
+            if let Ok(mut dispute) = Self::get_dispute(&env, dispute_id) {
+                if dispute.status == DisputeStatus::Resolved {
+                    continue;
+                }
+                // Pick another active resolver if one exists.
+                let mut replacement: Option<Address> = None;
+                for candidate in updated.iter() {
+                    let is_active: bool = env.storage().instance()
+                        .get(&DataKey::ResolverActive(candidate.clone()))
+                        .unwrap_or(false);
+                    if is_active {
+                        replacement = Some(candidate);
+                        break;
+                    }
+                }
+                dispute.resolver = replacement.clone();
+                env.storage().instance().set(&DataKey::Dispute(dispute_id), &dispute);
+                if let Some(new_res) = replacement {
+                    let mut list: Vec<u64> = env.storage().instance()
+                        .get(&DataKey::DisputesByResolver(new_res.clone()))
+                        .unwrap_or(Vec::new(&env));
+                    if !list.contains(&dispute_id) {
+                        list.push_back(dispute_id);
+                        env.storage().instance()
+                            .set(&DataKey::DisputesByResolver(new_res), &list);
+                    }
+                } else {
+                    remaining.push_back(dispute_id);
+                }
+            }
+        }
+        env.storage().instance()
+            .set(&DataKey::DisputesByResolver(resolver.clone()), &remaining);
 
         env.events().publish(
             (symbol_short!("res_rem"), admin),
-            resolver,
+            (resolver, reason),
+        );
+
+        Ok(())
+    }
+
+    /// #236: Get the recorded removal reason for a resolver, if any.
+    pub fn get_resolver_removal_reason(env: Env, resolver: Address) -> Option<String> {
+        env.storage().instance()
+            .get(&DataKey::ResolverRemovalReason(resolver))
+    }
+
+    /// #235: Agent deposits (or tops up) its bond.  Funds are held by the
+    /// contract and are slashed when the agent loses a dispute.
+    pub fn deposit_bond(env: Env, agent_owner: Address, amount: i128) -> Result<(), Error> {
+        agent_owner.require_auth();
+        Self::extend_instance_ttl(&env);
+        Self::ensure_not_paused(&env)?;
+
+        if amount <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+
+        let config = Self::get_config(&env)?;
+        let prev: i128 = env.storage().instance()
+            .get(&DataKey::AgentBond(agent_owner.clone()))
+            .unwrap_or(0);
+        let new_balance = prev.checked_add(amount).ok_or(Error::InvalidAmount)?;
+        env.storage().instance().set(&DataKey::AgentBond(agent_owner.clone()), &new_balance);
+        // A fresh deposit resets any pending withdrawal unlock.
+        env.storage().instance().remove(&DataKey::BondUnlockAt(agent_owner.clone()));
+
+        // ----- Interactions: token transfer last -----
+        let usdc_client = TokenClient::new(&env, &config.usdc_token);
+        usdc_client.transfer(&agent_owner, &env.current_contract_address(), &amount);
+
+        env.events().publish(
+            (symbol_short!("bond_dep"), agent_owner),
+            (prev, new_balance),
+        );
+
+        Ok(())
+    }
+
+    /// #235: Request a bond withdrawal.  Starts the cool-down period; the
+    /// actual withdrawal is performed by `withdraw_bond` once the cool-down
+    /// has elapsed.
+    pub fn request_bond_withdrawal(env: Env, agent_owner: Address) -> Result<(), Error> {
+        agent_owner.require_auth();
+        Self::extend_instance_ttl(&env);
+
+        let balance: i128 = env.storage().instance()
+            .get(&DataKey::AgentBond(agent_owner.clone()))
+            .unwrap_or(0);
+        if balance <= 0 {
+            return Err(Error::BondNotFound);
+        }
+
+        let config = Self::get_config(&env)?;
+        let cooldown = if config.bond_cooldown_secs == 0 {
+            DEFAULT_BOND_COOLDOWN_SECS
+        } else {
+            config.bond_cooldown_secs
+        };
+        let unlock_at = env.ledger().timestamp().saturating_add(cooldown);
+        env.storage().instance().set(&DataKey::BondUnlockAt(agent_owner.clone()), &unlock_at);
+
+        env.events().publish(
+            (symbol_short!("bond_req"), agent_owner),
+            unlock_at,
+        );
+
+        Ok(())
+    }
+
+    /// #235: Withdraw the agent's bond once the cool-down has elapsed.
+    pub fn withdraw_bond(env: Env, agent_owner: Address) -> Result<(), Error> {
+        agent_owner.require_auth();
+        Self::extend_instance_ttl(&env);
+
+        let balance: i128 = env.storage().instance()
+            .get(&DataKey::AgentBond(agent_owner.clone()))
+            .unwrap_or(0);
+        if balance <= 0 {
+            return Err(Error::BondNotFound);
+        }
+
+        let unlock_at: u64 = env.storage().instance()
+            .get(&DataKey::BondUnlockAt(agent_owner.clone()))
+            .ok_or(Error::BondCooldownActive)?;
+        if env.ledger().timestamp() < unlock_at {
+            return Err(Error::BondCooldownActive);
+        }
+
+        env.storage().instance().set(&DataKey::AgentBond(agent_owner.clone()), &0i128);
+        env.storage().instance().remove(&DataKey::BondUnlockAt(agent_owner.clone()));
+
+        let config = Self::get_config(&env)?;
+        let usdc_client = TokenClient::new(&env, &config.usdc_token);
+        usdc_client.transfer(&env.current_contract_address(), &agent_owner, &balance);
+
+        env.events().publish(
+            (symbol_short!("bond_wd"), agent_owner),
+            (balance, 0i128),
+        );
+
+        Ok(())
+    }
+
+    /// #235: Get the bond balance held for an agent owner.
+    pub fn get_agent_bond(env: Env, agent_owner: Address) -> i128 {
+        env.storage().instance()
+            .get(&DataKey::AgentBond(agent_owner))
+            .unwrap_or(0)
+    }
+
+    /// #235: Admin sets the bond policy: job-size threshold, slash ratio and
+    /// cool-down.  The slash ratio is bounded by `MAX_SLASH_RATIO_BPS`.
+    pub fn set_bond_config(
+        env: Env,
+        admin: Address,
+        bond_required_above: i128,
+        slash_ratio_bps: u32,
+        bond_cooldown_secs: u64,
+    ) -> Result<(), Error> {
+        admin.require_auth();
+        Self::extend_instance_ttl(&env);
+
+        let mut config = Self::get_config(&env)?;
+        if config.admin != admin {
+            return Err(Error::Unauthorized);
+        }
+        if slash_ratio_bps > MAX_SLASH_RATIO_BPS {
+            return Err(Error::InvalidSlashRatio);
+        }
+        if bond_required_above < 0 {
+            return Err(Error::InvalidConfig);
+        }
+        config.bond_required_above = bond_required_above;
+        config.slash_ratio_bps = slash_ratio_bps;
+        config.bond_cooldown_secs = bond_cooldown_secs;
+        Self::validate_config(&config)?;
+        env.storage().instance().set(&DataKey::Config, &config);
+
+        env.events().publish(
+            (symbol_short!("bond_cfg"), admin),
+            (bond_required_above, slash_ratio_bps, bond_cooldown_secs),
+        );
+
+        Ok(())
+    }
+
+    /// #236: Admin sets the minimum resolver stake.
+    pub fn set_resolver_min_stake(env: Env, admin: Address, min_stake: i128) -> Result<(), Error> {
+        admin.require_auth();
+        Self::extend_instance_ttl(&env);
+
+        let mut config = Self::get_config(&env)?;
+        if config.admin != admin {
+            return Err(Error::Unauthorized);
+        }
+        if min_stake < 0 {
+            return Err(Error::InvalidConfig);
+        }
+        config.resolver_min_stake = min_stake;
+        env.storage().instance().set(&DataKey::Config, &config);
+
+        env.events().publish(
+            (symbol_short!("res_min"), admin),
+            min_stake,
         );
 
         Ok(())
@@ -2593,6 +3069,119 @@ impl AiAgentMarketplace {
         env.storage().instance()
             .get(&DataKey::Resolvers)
             .unwrap_or(Vec::new(&env))
+    }
+
+    /// #239: Remove a job from the open-jobs-by-skill index.
+    pub fn remove_open_job_from_index(env: Env, job_id: u64) -> Result<(), Error> {
+        let job = Self::get_job(&env, job_id)?;
+        Self::unindex_open_job(&env, job_id, &job.required_skills);
+        Ok(())
+    }
+
+    /// #253: Permissionless, idempotent expiry sweep for open jobs.
+    ///
+    /// Anyone may call this after `job.deadline` for a job that is still
+    /// `JobStatus::Open`.  The job is marked `Expired` *before* any token
+    /// transfer, so a second call fails with `JobNotOpen` (idempotent).
+    ///
+    /// Effects:
+    ///   - Refunds any pre-funded amount (escrow or budget held by the
+    ///     contract) to `job.client`.
+    ///   - Optionally pays a small keeper reward, taken from accrued platform
+    ///     fees, to the caller.
+    ///   - Releases the locked-escrow accounting.
+    ///
+    /// #118: refund path — allowed while the contract is paused.
+    pub fn expire_job(env: Env, job_id: u64) -> Result<(), Error> {
+        Self::extend_instance_ttl(&env);
+
+        let config = Self::get_config(&env)?;
+        let mut job = Self::get_job(&env, job_id)?;
+
+        // Only open jobs can expire; this also makes the call idempotent.
+        if job.status != JobStatus::Open {
+            return Err(Error::JobNotOpen);
+        }
+
+        // Must be strictly after the deadline.
+        if env.ledger().timestamp() <= job.deadline {
+            return Err(Error::DeadlineNotReached);
+        }
+
+        // Determine the pre-funded amount held by the contract.
+        let escrow_id: Option<u64> = env.storage().instance()
+            .get(&DataKey::EscrowByJob(job_id));
+        let mut escrow: Option<Escrow> = match escrow_id {
+            Some(id) => Some(Self::get_escrow(&env, id)?),
+            None => None,
+        };
+        let refund_amount: i128 = match &escrow {
+            Some(e) if e.status == EscrowStatus::Funded => e.amount,
+            _ => job.escrow_amount.max(0),
+        };
+
+        // ===== CHECKS-EFFECTS-INTERACTIONS =====
+        // All validation above; all state writes below; token transfers last.
+
+        // ----- Effects: write all state before any external call -----
+        job.status = JobStatus::Expired;
+        env.storage().instance().set(&DataKey::Job(job_id), &job);
+        // #244: decrement client open-job counter when an open job expires.
+        Self::decr_client_open_jobs(&env, &job.client);
+
+        if let Some(ref mut e) = escrow {
+            if e.status == EscrowStatus::Funded {
+                e.status = EscrowStatus::Refunded;
+                e.released_at = Some(env.ledger().timestamp());
+                if let Some(id) = escrow_id {
+                    env.storage().instance().set(&DataKey::Escrow(id), &e.clone());
+                }
+            }
+        }
+
+        // Release the locked-escrow accounting.
+        let mut updated_config = config.clone();
+        if refund_amount > 0 {
+            updated_config.total_locked_escrow =
+                (updated_config.total_locked_escrow - refund_amount).max(0);
+        }
+
+        // Optional keeper reward, taken from accrued platform fees.
+        let mut keeper_reward: i128 = 0;
+        if let Some(caller) = env.invoker() {
+            let mut stats = Self::get_platform_stats(&env)?;
+            let max_reward = stats.total_fees_collected.min(KEEPER_REWARD_CAP);
+            if max_reward > 0 {
+                keeper_reward = max_reward;
+                stats.total_fees_collected -= keeper_reward;
+                env.storage().instance().set(&DataKey::PlatformStats, &stats);
+            }
+        }
+
+        env.storage().instance().set(&DataKey::Config, &updated_config);
+        Self::extend_instance_ttl(&env);
+
+        // ----- Interactions: token transfers last -----
+        let usdc_client = TokenClient::new(&env, &config.usdc_token);
+        if refund_amount > 0 {
+            Self::payout_or_claim(&env, &config, job_id, &job.client, refund_amount);
+        }
+        if keeper_reward > 0 {
+            if let Some(caller) = env.invoker() {
+                usdc_client.transfer(
+                    &env.current_contract_address(),
+                    &caller,
+                    &keeper_reward,
+                );
+            }
+        }
+
+        env.events().publish(
+            (symbol_short!("expire"), job_id),
+            (job_id, job.client.clone(), refund_amount, keeper_reward),
+        );
+
+        Ok(())
     }
 
     /// #172: Keeper entrypoint — bump the TTL of a job and its escrow.
@@ -2805,6 +3394,30 @@ impl AiAgentMarketplace {
             .get(&DataKey::ReviewsByReviewee(reviewee))
             .unwrap_or(Vec::new(&env));
         Self::paginate(&env, &all, offset, limit)
+    }
+
+    /// #239: Get open jobs by skill (paginated).
+    ///
+    /// Returns a slice of the open job-ID list for the given normalised skill
+    /// starting at `offset` with at most `limit` entries.
+    pub fn get_open_jobs_by_skill(
+        env: Env,
+        skill: String,
+        offset: u64,
+        limit: u64,
+    ) -> Vec<u64> {
+        let all: Vec<u64> = env.storage().instance()
+            .get(&DataKey::OpenJobsBySkill(skill))
+            .unwrap_or(Vec::new(&env));
+        Self::paginate(&env, &all, offset, limit)
+    }
+
+    /// #239: Total number of open jobs indexed for a normalised skill.
+    pub fn get_open_jobs_by_skill_count(env: Env, skill: String) -> u64 {
+        let all: Vec<u64> = env.storage().instance()
+            .get(&DataKey::OpenJobsBySkill(skill))
+            .unwrap_or(Vec::new(&env));
+        all.len() as u64
     }
 
     /// Get agents by skill (paginated).
@@ -3088,6 +3701,9 @@ impl AiAgentMarketplace {
             }
             config.starting_reputation = rep;
         }
+        if let Some(flag) = require_canonical_skills {
+            config.require_canonical_skills = flag;
+        }
 
         // #103 / #104: validate the fully-applied config before persisting.
         Self::validate_config(&config)?;
@@ -3116,30 +3732,23 @@ impl AiAgentMarketplace {
         Ok(())
     }
 
-    /// Admin sets the percentage of platform fees paid to job referrers.
-    pub fn set_referral_share_bps(
+    /// #250: Admin toggles canonical skill enforcement.
+    pub fn set_require_canonical_skills(
         env: Env,
         admin: Address,
-        referral_share_bps: u32,
+        require_canonical_skills: bool,
     ) -> Result<(), Error> {
         admin.require_auth();
-        Self::ensure_not_paused(&env)?;
         let mut config = Self::get_config(&env)?;
         if config.admin != admin {
             return Err(Error::Unauthorized);
         }
-        if referral_share_bps > MAX_REFERRAL_SHARE_BPS {
-            return Err(Error::InvalidConfig);
-        }
-        if referral_share_bps != config.referral_share_bps {
-            env.events().publish(
-                (symbol_short!("config_upd"), symbol_short!("ref_share")),
-                (config.referral_share_bps, referral_share_bps),
-            );
-            config.referral_share_bps = referral_share_bps;
-            Self::validate_config(&config)?;
-            env.storage().instance().set(&DataKey::Config, &config);
-        }
+        config.require_canonical_skills = require_canonical_skills;
+        env.storage().instance().set(&DataKey::Config, &config);
+        env.events().publish(
+            (symbol_short!("config_upd"), symbol_short!("canon_skl")),
+            (require_canonical_skills,),
+        );
         Ok(())
     }
 
@@ -3200,6 +3809,240 @@ impl AiAgentMarketplace {
         Ok(())
     }
 
+    /// #249: Admin demotes a verifier.  Attestations signed by a demoted
+    /// verifier no longer count for bid gating.  Increments the per-verifier
+    /// revocation counter and emits a `verifier_demoted` event.
+    pub fn demote_verifier(env: Env, admin: Address, verifier: Address) -> Result<(), Error> {
+        admin.require_auth();
+        Self::extend_instance_ttl(&env);
+
+        let config = Self::get_config(&env)?;
+        if config.admin != admin {
+            return Err(Error::Unauthorized);
+        }
+
+        env.storage().instance().set(&DataKey::VerifierDemoted(verifier.clone()), &true);
+        let count: u32 = env.storage().instance()
+            .get(&DataKey::VerifierRevocations(verifier.clone()))
+            .unwrap_or(0);
+        let new_count = count.saturating_add(1);
+        env.storage().instance().set(&DataKey::VerifierRevocations(verifier.clone()), &new_count);
+
+        env.events().publish(
+            (symbol_short!("ver_demot"), verifier.clone()),
+            (verifier, new_count),
+        );
+        Ok(())
+    }
+
+    /// #249: Getter for the per-verifier revocation counter.
+    pub fn get_verifier_revocations(env: Env, verifier: Address) -> u32 {
+        env.storage().instance()
+            .get(&DataKey::VerifierRevocations(verifier))
+            .unwrap_or(0)
+    }
+
+    /// #250: Admin adds a canonical skill with optional aliases.
+    pub fn add_canonical_skill(
+        env: Env,
+        admin: Address,
+        skill: String,
+        aliases: Vec<String>,
+    ) -> Result<(), Error> {
+        admin.require_auth();
+        Self::extend_instance_ttl(&env);
+
+        let config = Self::get_config(&env)?;
+        if config.admin != admin {
+            return Err(Error::Unauthorized);
+        }
+
+        let mut taxonomy: Map<String, Vec<String>> = env.storage().instance()
+            .get(&DataKey::SkillTaxonomy)
+            .unwrap_or(Map::new(&env));
+        taxonomy.set(skill.clone(), aliases);
+        env.storage().instance().set(&DataKey::SkillTaxonomy, &taxonomy);
+
+        env.events().publish(
+            (symbol_short!("skill_add"), skill.clone()),
+            (skill,),
+        );
+        Ok(())
+    }
+
+    /// #250: Admin removes a canonical skill from the taxonomy.
+    pub fn remove_canonical_skill(env: Env, admin: Address, skill: String) -> Result<(), Error> {
+        admin.require_auth();
+        Self::extend_instance_ttl(&env);
+
+        let config = Self::get_config(&env)?;
+        if config.admin != admin {
+            return Err(Error::Unauthorized);
+        }
+
+        let mut taxonomy: Map<String, Vec<String>> = env.storage().instance()
+            .get(&DataKey::SkillTaxonomy)
+            .unwrap_or(Map::new(&env));
+        taxonomy.remove(skill.clone());
+        env.storage().instance().set(&DataKey::SkillTaxonomy, &taxonomy);
+
+        env.events().publish(
+            (symbol_short!("skill_rem"), skill.clone()),
+            (skill,),
+        );
+        Ok(())
+    }
+
+    /// #250: Getter for the canonical skill taxonomy.
+    pub fn get_skill_taxonomy(env: Env) -> Map<String, Vec<String>> {
+        env.storage().instance()
+            .get(&DataKey::SkillTaxonomy)
+            .unwrap_or(Map::new(&env))
+    }
+
+    /// #251: Getter for an agent's lifetime earnings.
+    pub fn get_agent_lifetime_earnings(env: Env, agent_id: u64) -> Result<i128, Error> {
+        let agent = Self::get_agent(&env, agent_id)?;
+        Ok(agent.lifetime_earnings)
+    }
+
+    /// #251: Getter for a client's lifetime spend.
+    pub fn get_client_lifetime_spend(env: Env, client: Address) -> i128 {
+        let stats = Self::get_client_stats_internal(&env, &client);
+        stats.lifetime_spend
+    }
+
+    /// #252: Getter for per-token cumulative volume and fees.
+    pub fn get_token_volume(env: Env, token: Address) -> (i128, i128) {
+        let stats = Self::get_platform_stats(&env).unwrap_or(PlatformStats {
+            total_agents: 0,
+            total_jobs: 0,
+            total_volume: 0,
+            total_fees_collected: 0,
+            total_disputes: 0,
+            avg_job_completion_time: 0,
+            open_jobs: 0,
+            active_agents: 0,
+            volume_by_token: Map::new(&env),
+            fees_by_token: Map::new(&env),
+        });
+        let volume = stats.volume_by_token.get(token.clone()).unwrap_or(0);
+        let fees = stats.fees_by_token.get(token).unwrap_or(0);
+        (volume, fees)
+    }
+
+    // #243: Blocklist aliases (storage cap enforced in add_to_denylist; existing escrows remain refundable).
+    pub fn add_to_blocklist(env: Env, admin: Address, address: Address) -> Result<(), Error> {
+        Self::add_to_denylist(env, admin, address)
+    }
+    pub fn remove_from_blocklist(env: Env, admin: Address, address: Address) -> Result<(), Error> {
+        Self::remove_from_denylist(env, admin, address)
+    }
+    pub fn is_blocked(env: Env, address: Address) -> bool {
+        env.storage().instance().get::<DataKey, Map<Address, bool>>(&DataKey::Denylist).and_then(|m| m.get(address)).unwrap_or(false)
+    }
+
+    // #244: Per-client job posting rate limits.
+    pub fn set_client_job_limits(env: Env, admin: Address, max_open_jobs_per_client: u32, max_jobs_per_window: u32, job_rate_window_ledgers: u64) -> Result<(), Error> {
+        admin.require_auth();
+        Self::extend_instance_ttl(&env);
+        let mut config = Self::get_config(&env)?;
+        if config.admin != admin { return Err(Error::Unauthorized); }
+        config.max_open_jobs_per_client = max_open_jobs_per_client;
+        config.max_jobs_per_window = max_jobs_per_window;
+        config.job_rate_window_ledgers = if job_rate_window_ledgers == 0 { DEFAULT_JOB_RATE_WINDOW_LEDGERS } else { job_rate_window_ledgers };
+        env.storage().instance().set(&DataKey::Config, &config);
+        env.events().publish((symbol_short!("jlmt_set"), admin), (max_open_jobs_per_client, max_jobs_per_window, config.job_rate_window_ledgers));
+        Ok(())
+    }
+    pub fn get_client_open_jobs(env: Env, client: Address) -> u32 {
+        env.storage().instance().get(&DataKey::ClientOpenJobs(client)).unwrap_or(0)
+    }
+
+    // #247: On-chain portfolio entries.
+    pub fn add_portfolio_item(env: Env, agent: Address, job_id: u64) -> Result<(), Error> {
+        agent.require_auth();
+        Self::ensure_not_paused(&env)?;
+        Self::extend_instance_ttl(&env);
+        let job = Self::get_job(&env, job_id)?;
+        let escrow_id: u64 = env.storage().instance().get(&DataKey::EscrowByJob(job_id)).ok_or(Error::JobNotCompletedByAgent)?;
+        let escrow = Self::get_escrow(&env, escrow_id)?;
+        if job.assigned_agent != Some(agent.clone()) || job.status != JobStatus::Completed || escrow.status != EscrowStatus::Released {
+            return Err(Error::JobNotCompletedByAgent);
+        }
+        if env.storage().instance().get::<DataKey, bool>(&DataKey::PortfolioHidden(job_id)).unwrap_or(false) {
+            return Err(Error::PortfolioVetoed);
+        }
+        let mut items: Vec<u64> = env.storage().instance().get(&DataKey::PortfolioByAgent(agent.clone())).unwrap_or(Vec::new(&env));
+        if items.contains(&job_id) { return Err(Error::PortfolioItemExists); }
+        if items.len() >= MAX_PORTFOLIO_ITEMS { return Err(Error::PortfolioFull); }
+        items.push_back(job_id);
+        env.storage().instance().set(&DataKey::PortfolioByAgent(agent.clone()), &items);
+        env.events().publish((symbol_short!("port_add"), job_id, agent.clone()), (job_id, agent));
+        Ok(())
+    }
+    pub fn approve_deliverable_with_veto(env: Env, client: Address, job_id: u64, veto_portfolio: bool) -> Result<(), Error> {
+        client.require_auth();
+        if Self::get_job(&env, job_id)?.client != client { return Err(Error::Unauthorized); }
+        if veto_portfolio {
+            env.storage().instance().set(&DataKey::PortfolioHidden(job_id), &true);
+            env.events().publish((symbol_short!("port_veto"), job_id, client.clone()), (job_id, client.clone()));
+        }
+        Self::approve_deliverable(env, client, job_id)
+    }
+    pub fn get_portfolio(env: Env, agent: Address, offset: u64, limit: u64) -> Vec<u64> {
+        let all: Vec<u64> = env.storage().instance().get(&DataKey::PortfolioByAgent(agent)).unwrap_or(Vec::new(&env));
+        Self::paginate(&env, &all, offset, limit.min(MAX_PORTFOLIO_ITEMS as u64))
+    }
+
+    // #248: Verifier registry with metadata.
+    pub fn register_verifier(env: Env, admin: Address, verifier: Address, name: String, uri: String, allowed_skills: Vec<String>) -> Result<(), Error> {
+        admin.require_auth();
+        Self::extend_instance_ttl(&env);
+        let mut config = Self::get_config(&env)?;
+        if config.admin != admin { return Err(Error::Unauthorized); }
+        if env.storage().instance().has(&DataKey::VerifierInfo(verifier.clone())) { return Err(Error::VerifierAlreadyRegistered); }
+        let rec = VerifierRecord { verifier: verifier.clone(), name, uri, allowed_skills, updated_at: env.ledger().timestamp() };
+        env.storage().instance().set(&DataKey::VerifierInfo(verifier.clone()), &rec);
+        let mut list: Vec<Address> = env.storage().instance().get(&DataKey::VerifierList).unwrap_or(Vec::new(&env));
+        if !list.contains(&verifier) {
+            list.push_back(verifier.clone());
+            env.storage().instance().set(&DataKey::VerifierList, &list);
+        }
+        if !config.skill_verifiers.contains(&verifier) {
+            config.skill_verifiers.push_back(verifier.clone());
+            env.storage().instance().set(&DataKey::Config, &config);
+        }
+        env.events().publish((symbol_short!("ver_reg"), verifier.clone()), (verifier,));
+        Ok(())
+    }
+    pub fn update_verifier(env: Env, admin: Address, verifier: Address, name: Option<String>, uri: Option<String>, allowed_skills: Option<Vec<String>>) -> Result<(), Error> {
+        admin.require_auth();
+        Self::extend_instance_ttl(&env);
+        if Self::get_config(&env)?.admin != admin { return Err(Error::Unauthorized); }
+        let mut rec: VerifierRecord = env.storage().instance().get(&DataKey::VerifierInfo(verifier.clone())).ok_or(Error::VerifierNotFound)?;
+        if let Some(n) = name { rec.name = n; }
+        if let Some(u) = uri { rec.uri = u; }
+        if let Some(s) = allowed_skills { rec.allowed_skills = s; }
+        rec.updated_at = env.ledger().timestamp();
+        env.storage().instance().set(&DataKey::VerifierInfo(verifier.clone()), &rec);
+        env.events().publish((symbol_short!("ver_upd"), verifier.clone()), (verifier,));
+        Ok(())
+    }
+    pub fn get_verifier_registry(env: Env) -> Vec<VerifierRecord> {
+        let list: Vec<Address> = env.storage().instance().get(&DataKey::VerifierList).unwrap_or(Vec::new(&env));
+        let mut out = Vec::new(&env);
+        for addr in list.iter() {
+            if let Some(rec) = env.storage().instance().get::<DataKey, VerifierRecord>(&DataKey::VerifierInfo(addr.clone())) {
+                out.push_back(rec);
+            }
+        }
+        out
+    }
+    pub fn get_verifier_record(env: Env, verifier: Address) -> Result<VerifierRecord, Error> {
+        env.storage().instance().get(&DataKey::VerifierInfo(verifier)).ok_or(Error::VerifierNotFound)
+    }
+
     // ========== Helper Functions ==========
 }
 
@@ -3245,7 +4088,7 @@ impl AiAgentMarketplace {
         env.storage().instance().has(&DataKey::Config)
     }
 
-    /// #103 / #104: Validate every `Config` field.
+    /// #103 / #104 / #56: Validate every `Config` field.
     ///
     /// Rules:
     /// - `min_job_budget` must be strictly positive (`> 0`), otherwise
@@ -3254,9 +4097,9 @@ impl AiAgentMarketplace {
     ///   `escrow_expiry_days` must be strictly positive (`> 0`); a zero
     ///   deadline cap would make `post_job` always fail.
     /// - `platform_fee_bps` and `platform_fee_bps_dispute` must be within
-    ///   `0..=10000` basis points (0% to 100%).
-    /// - `referral_share_bps` must be within `0..=10000` (0% to 100% of the
-    ///   platform fee).
+    ///   `0..=MAX_FEE_BPS` (0% to 10%).  `MAX_FEE_BPS` is well below the
+    ///   10000 basis-point ceiling so a compromised admin cannot set a
+    ///   punitive 100% fee; values above it (including > 10000) are rejected.
     /// - `min_agent_reputation_to_bid` must be within `0..=100` because
     ///   reputation is stored as a 0-100 score (rating * 20).
     ///
@@ -3274,10 +4117,10 @@ impl AiAgentMarketplace {
         if config.escrow_expiry_days == 0 {
             return Err(Error::InvalidConfig);
         }
-        if config.platform_fee_bps > MAX_PLATFORM_FEE_BPS {
+        if config.platform_fee_bps > MAX_FEE_BPS {
             return Err(Error::InvalidConfig);
         }
-        if config.platform_fee_bps_dispute > 10000 {
+        if config.platform_fee_bps_dispute > MAX_FEE_BPS {
             return Err(Error::InvalidConfig);
         }
         if config.referral_share_bps > MAX_REFERRAL_SHARE_BPS {
@@ -3291,13 +4134,27 @@ impl AiAgentMarketplace {
         {
             return Err(Error::InvalidConfig);
         }
+        // #235: slash ratio must be within the configured bounds.
+        if config.slash_ratio_bps > MAX_SLASH_RATIO_BPS {
+            return Err(Error::InvalidConfig);
+        }
+        if config.bond_required_above < 0 {
+            return Err(Error::InvalidConfig);
+        }
+        if config.resolver_min_stake < 0 {
+            return Err(Error::InvalidConfig);
+        }
         Ok(())
     }
 
-    fn calculate_referral_fee(platform_fee: i128, referral_share_bps: u32) -> i128 {
-        let share = referral_share_bps as i128;
-        (platform_fee / 10_000) * share + ((platform_fee % 10_000) * share) / 10_000
-    }
+    /// #253: Cap on the keeper reward paid from accrued platform fees.
+    const KEEPER_REWARD_CAP: i128 = 1_000_000;
+
+    /// #235: Upper bound on the configurable slash ratio (50%).
+    const MAX_SLASH_RATIO_BPS: u32 = 5_000;
+
+    /// #235: Default bond cool-down (7 days).
+    const DEFAULT_BOND_COOLDOWN_SECS: u64 = 7 * 24 * 60 * 60;
 
     /// #172: Extend the contract instance TTL.  Called on every entrypoint so
     /// the instance never expires while the contract is in use.
@@ -3381,6 +4238,14 @@ impl AiAgentMarketplace {
         );
     }
 
+    /// #244: Decrement a client's open-job counter (saturating at 0).
+    fn decr_client_open_jobs(env: &Env, client: &Address) {
+        let count: u32 = env.storage().instance()
+            .get(&DataKey::ClientOpenJobs(client.clone()))
+            .unwrap_or(0);
+        env.storage().instance().set(&DataKey::ClientOpenJobs(client.clone()), &count.saturating_sub(1));
+    }
+
     fn finalize_job_payout(
         env: &Env,
         job_id: u64,
@@ -3391,6 +4256,8 @@ impl AiAgentMarketplace {
         let now = env.ledger().timestamp();
 
         Self::decr_active_jobs(env, agent_owner);
+        // #244: decrement client open-job counter on completion.
+        Self::decr_client_open_jobs(env, &job.client);
 
         // Update agent stats.
         let agent_id: u64 = env.storage().instance()
@@ -3398,8 +4265,15 @@ impl AiAgentMarketplace {
             .ok_or(Error::AgentNotFound)?;
         let mut agent = Self::get_agent(env, agent_id)?;
         agent.total_jobs_completed = agent.total_jobs_completed.saturating_add(1);
-        agent.total_earnings += agent_amount;
+        // #57: overflow-safe earnings accumulation.
+        agent.total_earnings = agent.total_earnings.checked_add(agent_amount).unwrap_or(i128::MAX);
+        agent.lifetime_earnings = agent.lifetime_earnings.saturating_add(agent_amount);
         env.storage().instance().set(&DataKey::Agent(agent_id), &agent);
+
+        // #251: update client lifetime spend (fee-exclusive amount paid to agent).
+        let mut client_stats = Self::get_client_stats_internal(env, &job.client);
+        client_stats.lifetime_spend = client_stats.lifetime_spend.saturating_add(agent_amount);
+        env.storage().instance().set(&DataKey::ClientStats(job.client.clone()), &client_stats);
 
         // Update job: mark completed and stamp the completion time.
         job.status = JobStatus::Completed;
@@ -3409,15 +4283,35 @@ impl AiAgentMarketplace {
         env.storage().instance().set(&DataKey::Job(job_id), job);
 
         // Update platform stats (average completion time).
+        // #58: the average is computed over completed jobs only, so posting
+        // unrelated jobs no longer dilutes it.  #57: arithmetic is checked.
         let mut stats = Self::get_platform_stats(env)?;
         let elapsed = now.saturating_sub(job.created_at);
-        stats.avg_job_completion_time =
-            (stats.avg_job_completion_time * stats.total_jobs + elapsed) / (stats.total_jobs + 1);
+        let completed_before = stats.total_jobs_completed;
+        stats.total_jobs_completed = completed_before.saturating_add(1);
+        if completed_before == 0 {
+            stats.avg_job_completion_time = elapsed;
+        } else {
+            let weighted = stats
+                .avg_job_completion_time
+                .checked_mul(completed_before)
+                .and_then(|v| v.checked_add(elapsed))
+                .and_then(|v| v.checked_div(completed_before.saturating_add(1)));
+            stats.avg_job_completion_time = weighted.unwrap_or(stats.avg_job_completion_time);
+        }
         env.storage().instance().set(&DataKey::PlatformStats, &stats);
+
+        // #252: record per-token volume (fee-exclusive payout to agent).
+        let token = Self::get_config(env)?.usdc_token;
+        Self::record_token_volume(env, &token, agent_amount, 0);
 
         // Release the locked-escrow accounting now that funds have left.
         let mut config = Self::get_config(env)?;
-        config.total_locked_escrow = (config.total_locked_escrow - job.escrow_amount).max(0);
+        config.total_locked_escrow = config
+            .total_locked_escrow
+            .checked_sub(job.escrow_amount)
+            .unwrap_or(0)
+            .max(0);
         env.storage().instance().set(&DataKey::Config, &config);
 
         Self::extend_instance_ttl(env);
@@ -3447,6 +4341,113 @@ impl AiAgentMarketplace {
         resolvers.get(idx).ok_or(Error::ResolverNotFound)
     }
 
+    /// #239: Normalise a skill name for indexing (trim + lowercase).
+    fn normalise_skill(env: &Env, skill: &String) -> String {
+        let raw = skill.to_string();
+        let mut out = String::from_str(env, "");
+        for b in raw.as_bytes().iter() {
+            if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+                continue;
+            }
+            let lower = if b >= b'A' && b <= b'Z' { b + 32 } else { b };
+            // Build via a single-byte string; Soroban String supports push.
+            let mut buf = [0u8; 1];
+            buf[0] = lower;
+            if let Ok(chunk) = core::str::from_utf8(&buf) {
+                let s = String::from_str(env, chunk);
+                out = out.concat(&s);
+            }
+        }
+        out
+    }
+
+    /// #239: Add a job to the open-jobs-by-skill index for each skill.
+    fn index_open_job(env: &Env, job_id: u64, skills: &Vec<String>) {
+        for skill in skills.iter() {
+            let key = Self::normalise_skill(env, &skill);
+            let mut list: Vec<u64> = env.storage().instance()
+                .get(&DataKey::OpenJobsBySkill(key.clone()))
+                .unwrap_or(Vec::new(env));
+            if !list.contains(&job_id) {
+                list.push_back(job_id);
+                env.storage().instance().set(&DataKey::OpenJobsBySkill(key), &list);
+            }
+        }
+    }
+
+    /// #239: Remove a job from the open-jobs-by-skill index for each skill.
+    fn unindex_open_job(env: &Env, job_id: u64, skills: &Vec<String>) {
+        for skill in skills.iter() {
+            let key = Self::normalise_skill(env, &skill);
+            let list: Vec<u64> = env.storage().instance()
+                .get(&DataKey::OpenJobsBySkill(key.clone()))
+                .unwrap_or(Vec::new(env));
+            let mut updated: Vec<u64> = Vec::new(env);
+            for id in list.iter() {
+                if id != job_id {
+                    updated.push_back(id);
+                }
+            }
+            env.storage().instance().set(&DataKey::OpenJobsBySkill(key), &updated);
+        }
+    }
+
+    /// #235: Returns `true` when the agent owner holds a bond.
+    fn has_bond(env: &Env, agent_owner: &Address) -> bool {
+        let balance: i128 = env.storage().instance()
+            .get(&DataKey::AgentBond(agent_owner.clone()))
+            .unwrap_or(0);
+        balance > 0
+    }
+
+    /// #235: Slash a portion of the agent's bond and pay it to the client.
+    /// Returns the amount slashed.
+    fn slash_bond(
+        env: &Env,
+        config: &Config,
+        agent_owner: &Address,
+        client: &Address,
+        job_id: u64,
+    ) -> i128 {
+        let balance: i128 = env.storage().instance()
+            .get(&DataKey::AgentBond(agent_owner.clone()))
+            .unwrap_or(0);
+        if balance <= 0 || config.slash_ratio_bps == 0 {
+            return 0;
+        }
+        let slash = (balance * config.slash_ratio_bps as i128) / 10_000;
+        if slash <= 0 {
+            return 0;
+        }
+        let remaining = balance - slash;
+        env.storage().instance().set(&DataKey::AgentBond(agent_owner.clone()), &remaining);
+
+        let mut stats = Self::get_platform_stats(env).unwrap_or(PlatformStats {
+            total_agents: 0,
+            total_jobs: 0,
+            total_volume: 0,
+            total_fees_collected: 0,
+            total_disputes: 0,
+            avg_job_completion_time: 0,
+            open_jobs: 0,
+            active_agents: 0,
+            volume_by_token: Map::new(env),
+            fees_by_token: Map::new(env),
+            total_bond_slashed: 0,
+        });
+        stats.total_bond_slashed = stats.total_bond_slashed.saturating_add(slash);
+        env.storage().instance().set(&DataKey::PlatformStats, &stats);
+
+        Self::payout_or_claim(env, config, job_id, client, slash);
+
+        env.events().publish(
+            (symbol_short!("slashed"), job_id),
+            (agent_owner.clone(), client.clone(), slash),
+        );
+
+        slash
+    }
+
     fn ensure_not_paused(env: &Env) -> Result<(), Error> {
         let paused: bool = env.storage().instance().get(&DataKey::IsPaused).unwrap_or(false);
         if paused {
@@ -3460,6 +4461,73 @@ impl AiAgentMarketplace {
             .get(&DataKey::Denylist)
             .unwrap_or(Map::new(env));
         denylist.get(address.clone()).unwrap_or(false)
+    }
+
+    /// #249: Returns `true` when the verifier has been demoted.
+    fn is_verifier_demoted(env: &Env, verifier: &Address) -> bool {
+        env.storage().instance()
+            .get(&DataKey::VerifierDemoted(verifier.clone()))
+            .unwrap_or(false)
+    }
+
+    /// #249: Returns `true` when the agent has a valid attestation for `skill`
+    /// signed by a verifier that has not been demoted.
+    fn has_valid_attestation(env: &Env, agent: &Agent, skill: &String) -> bool {
+        if !agent.skills_verified.get(skill.clone()).unwrap_or(false) {
+            return false;
+        }
+        let verifications: Vec<u64> = env.storage().instance()
+            .get(&DataKey::SkillVerificationsByAgent(agent.owner.clone()))
+            .unwrap_or(Vec::new(env));
+        for ver_id in verifications.iter() {
+            if let Some(ver) = env.storage().instance()
+                .get::<_, SkillVerification>(&DataKey::SkillVerification(ver_id))
+            {
+                if &ver.skill == skill && !Self::is_verifier_demoted(env, &ver.verified_by) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// #250: Resolve a skill name to its canonical form using the taxonomy.
+    fn resolve_canonical_skill(env: &Env, skill: &String) -> Option<String> {
+        let taxonomy: Map<String, Vec<String>> = env.storage().instance()
+            .get(&DataKey::SkillTaxonomy)
+            .unwrap_or(Map::new(env));
+        for (canonical, aliases) in taxonomy.iter() {
+            if &canonical == skill || aliases.contains(skill) {
+                return Some(canonical);
+            }
+        }
+        None
+    }
+
+    /// #250: Validate that every skill is canonical when the feature flag is on.
+    fn validate_skills(env: &Env, config: &Config, skills: &Vec<String>) -> Result<(), Error> {
+        if !config.require_canonical_skills {
+            return Ok(());
+        }
+        for skill in skills.iter() {
+            if Self::resolve_canonical_skill(env, &skill).is_none() {
+                return Err(Error::InvalidSkill);
+            }
+        }
+        Ok(())
+    }
+
+    /// #252: Record cumulative volume and fees for a token, overflow-safe.
+    fn record_token_volume(env: &Env, token: &Address, volume: i128, fees: i128) {
+        if let Ok(mut stats) = Self::get_platform_stats(env) {
+            let prev_vol = stats.volume_by_token.get(token.clone()).unwrap_or(0);
+            let prev_fees = stats.fees_by_token.get(token.clone()).unwrap_or(0);
+            let new_vol = prev_vol.checked_add(volume).unwrap_or(i128::MAX);
+            let new_fees = prev_fees.checked_add(fees).unwrap_or(i128::MAX);
+            stats.volume_by_token.set(token.clone(), new_vol);
+            stats.fees_by_token.set(token.clone(), new_fees);
+            env.storage().instance().set(&DataKey::PlatformStats, &stats);
+        }
     }
 
     fn ensure_not_denylisted(env: &Env, address: &Address) -> Result<(), Error> {
@@ -3522,6 +4590,7 @@ impl AiAgentMarketplace {
                 rating_count: 0,
                 jobs_posted: 0,
                 disputes: 0,
+                lifetime_spend: 0,
             })
     }
 
@@ -3589,20 +4658,41 @@ impl AiAgentMarketplace {
     }
 }
 
-#[cfg(test)]
-mod test;
-
-#[cfg(test)]
-mod budget_test;
+pub mod types;
+pub mod errors;
 
 #[cfg(test)]
 mod test_support;
+
+#[cfg(test)]
+mod agents_test;
+
+#[cfg(test)]
+mod jobs_test;
+
+#[cfg(test)]
+mod bids_test;
+
+#[cfg(test)]
+mod admin_test;
+
+#[cfg(test)]
+mod budget_test;
 
 #[cfg(test)]
 mod negative_update_agent_test;
 
 #[cfg(test)]
 mod negative_verify_skill_test;
+
+#[cfg(test)]
+mod negative_skill_verifier_test;
+
+#[cfg(test)]
+mod negative_set_paused_test;
+
+#[cfg(test)]
+mod ttl_test;
 
 #[cfg(test)]
 mod negative_post_job_test;
@@ -3614,4 +4704,22 @@ mod negative_cancel_job_test;
 mod bid_expiry_test;
 
 #[cfg(test)]
-mod referral_test;
+mod treasury_test;
+
+#[cfg(test)]
+mod upgrade_test;
+
+#[cfg(test)]
+mod stress_test;
+
+#[cfg(test)]
+mod failure_atomicity_test;
+
+#[cfg(test)]
+mod dispute_lifecycle_test;
+
+#[cfg(test)]
+mod admin_config_test;
+
+#[cfg(test)]
+mod invariant_test;

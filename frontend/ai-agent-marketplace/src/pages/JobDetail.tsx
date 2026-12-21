@@ -29,6 +29,10 @@ import {
 } from '@/lib/ipfs';
 import { isAddressBlocked } from '@/lib/compliance';
 import { notify } from '@/lib/notify';
+import { ReportAbuse } from '@/components/ReportAbuse';
+import { Markdown } from '@/components/Markdown';
+import { DeliverableUploader } from '@/components/DeliverableUploader';
+import { downloadJobReceipt } from '@/lib/receipts';
 
 /**
  * Number of days after escrow creation beyond which the client may reclaim
@@ -46,9 +50,16 @@ const BIDS_PAGE_SIZE = 20;
 export const JobDetail: React.FC = () => {
   const { jobId } = useParams<{ jobId: string }>();
   const navigate = useNavigate();
-  const { publicKey, isConnected, signTransaction } = useWallet();
+  const { publicKey, isConnected, signTransaction, networkMismatch } = useWallet();
   const { getContractClient } = useStellar();
   const queryClient = useQueryClient();
+  const [isActing, setIsActing] = useState(false);
+  // Every on-chain action needs a signature, which fails while Freighter is on
+  // the wrong network; the layout banner explains how to fix it.
+  const mismatchTitle = networkMismatch
+    ? `Switch Freighter to ${networkMismatch.expectedLabel} to continue`
+    : undefined;
+  const actionsDisabled = isActing || !!networkMismatch;
   const [activeTab, setActiveTab] = useState<'details' | 'bids' | 'activity'>('details');
   const [showBidModal, setShowBidModal] = useState(false);
   const [bidAmount, setBidAmount] = useState('');
@@ -73,8 +84,18 @@ export const JobDetail: React.FC = () => {
   const [submittedDeliverableCid, setSubmittedDeliverableCid] = useState<string | null>(null);
   const deliverableFileRef = useRef<HTMLInputElement>(null);
   const loadMoreBidsRef = useRef<HTMLDivElement>(null);
+  const [isExportingReceipt, setIsExportingReceipt] = useState(false);
 
   const jobIdNum = parseInt(jobId || '0');
+
+  useDocumentMeta({
+    title: job ? `${job.title} | Job #${jobIdNum}` : `Job #${jobIdNum} | AI Agent Marketplace`,
+    description: job
+      ? job.description.length > 160
+        ? `${job.description.slice(0, 157)}…`
+        : job.description
+      : 'View job details, bids, and escrow status on the AI Agent Marketplace.',
+  });
 
   // ── job query ──────────────────────────────────────────────────────────────
   const {
@@ -220,7 +241,7 @@ export const JobDetail: React.FC = () => {
         queryClient.invalidateQueries({ queryKey: ['job', jobIdNum] }),
         queryClient.invalidateQueries({ queryKey: ['job-bids', jobIdNum] }),
       ]);
-      notify.success('Bid placed successfully!');
+      notify.success('Bid placed successfully!', undefined, 'bidUpdates');
     } catch (err) {
       console.error('Bid failed:', err);
       alert(err instanceof Error ? err.message : 'Failed to place bid. Please try again.');
@@ -386,6 +407,22 @@ export const JobDetail: React.FC = () => {
     }
   };
 
+  const handleDownloadReceipt = async () => {
+    if (!job) return;
+    setIsExportingReceipt(true);
+    try {
+      await downloadJobReceipt(job, {
+        deliverableCid: submittedDeliverableCid,
+        reviews,
+      });
+    } catch (err) {
+      console.error('Receipt export failed:', err);
+      notify.error('Failed to generate the job receipt. Please try again.');
+    } finally {
+      setIsExportingReceipt(false);
+    }
+  };
+
   const handleReclaimFunds = async () => {
     if (!publicKey || !isClient) return;
     const client = getContractClient();
@@ -408,11 +445,7 @@ export const JobDetail: React.FC = () => {
 
   // ── loading / error ─────────────────────────────────────────────────────────
   if (isLoading) {
-    return (
-      <div className="min-h-screen flex items-center justify-center">
-        <Loader2 className="h-12 w-12 animate-spin text-primary" />
-      </div>
-    );
+    return <SkeletonDetail />;
   }
 
   if (error || !job) {
@@ -505,7 +538,9 @@ export const JobDetail: React.FC = () => {
                 </span>
               </div>
               <h1 className="text-3xl lg:text-4xl font-bold text-foreground mb-3">{job.title}</h1>
-              <p className="text-lg text-muted-foreground max-w-3xl">{job.description}</p>
+              <div className="text-lg text-muted-foreground max-w-3xl">
+                <Markdown content={job.description} />
+              </div>
             </div>
 
             {/* Budget & Deadline Card */}
@@ -580,7 +615,12 @@ export const JobDetail: React.FC = () => {
         {/* ── Action Buttons ── */}
         <div className="flex flex-wrap gap-3 mb-8">
           {job.status === 'Open' && canBid && (
-            <Button onClick={() => setShowBidModal(true)} className="flex-1 sm:flex-none">
+            <Button
+              onClick={() => setShowBidModal(true)}
+              disabled={!!networkMismatch}
+              title={mismatchTitle}
+              className="flex-1 sm:flex-none"
+            >
               <Send className="h-4 w-4 mr-2" />
               Place Bid
             </Button>
@@ -602,7 +642,8 @@ export const JobDetail: React.FC = () => {
                     key={bid.id}
                     variant="outline"
                     onClick={() => handleAcceptBid(bid.id)}
-                    disabled={isActing}
+                    disabled={actionsDisabled}
+                    title={mismatchTitle}
                     className="flex-1 sm:flex-none"
                   >
                     Accept {bid.agent.slice(0, 6)}… ({formatPrice(bid.amount)})
@@ -612,7 +653,7 @@ export const JobDetail: React.FC = () => {
           )}
 
           {job.status === 'InProgress' && isAssignedAgent && !job.deliverableHash && (
-            <Button onClick={() => setShowDeliverableModal(true)} disabled={isActing} className="flex-1 sm:flex-none bg-primary">
+            <Button onClick={() => setShowDeliverableModal(true)} disabled={actionsDisabled} title={mismatchTitle} className="flex-1 sm:flex-none bg-primary">
               <FileText className="h-4 w-4 mr-2" />
               Submit Deliverable
             </Button>
@@ -621,7 +662,8 @@ export const JobDetail: React.FC = () => {
           {job.status === 'Completed' && job.deliverableHash && isClient && !job.completedAt && (
             <Button
               onClick={handleApprove}
-              disabled={isActing}
+              disabled={actionsDisabled}
+              title={mismatchTitle}
               className="flex-1 sm:flex-none bg-green-500 hover:bg-green-600"
             >
               <CheckCircle className="h-4 w-4 mr-2" />
@@ -630,23 +672,51 @@ export const JobDetail: React.FC = () => {
           )}
 
           {job.status === 'Disputed' && (
-            <Badge variant="destructive" className="flex items-center gap-1 self-center">
-              <AlertCircle className="h-3 w-3" /> Under Dispute Resolution
-            </Badge>
+            <>
+              <Badge variant="destructive" className="flex items-center gap-1 self-center">
+                <AlertCircle className="h-3 w-3" /> Under Dispute Resolution
+              </Badge>
+              <Link
+                to={`/jobs/${jobIdNum}/dispute`}
+                className="btn-secondary flex items-center gap-2 text-sm"
+              >
+                <FileText className="h-4 w-4" />
+                View Dispute
+              </Link>
+            </>
           )}
 
           {canReclaimFunds && (
             <Button
               onClick={handleReclaimFunds}
-              disabled={isActing}
+              disabled={actionsDisabled}
               variant="outline"
               className="flex-1 sm:flex-none border-destructive text-destructive hover:bg-destructive hover:text-destructive-foreground"
-              title="Reclaim your USDC after the escrow expiry window"
+              title={mismatchTitle ?? 'Reclaim your USDC after the escrow expiry window'}
             >
               <RefreshCw className="h-4 w-4 mr-2" />
               Reclaim Funds
             </Button>
           )}
+
+          {job.status === 'Completed' && (
+            <Button
+              variant="outline"
+              onClick={handleDownloadReceipt}
+              disabled={isExportingReceipt}
+              className="flex-1 sm:flex-none"
+            >
+              {isExportingReceipt ? (
+                <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+              ) : (
+                <FileText className="h-4 w-4 mr-2" />
+              )}
+              Download Receipt
+            </Button>
+          )}
+
+          {/* Report abuse — available regardless of wallet connection */}
+          <ReportAbuse targetType="job" targetId={String(jobIdNum)} />
         </div>
 
         {/* ── Review form (participants only, once, after completion) ── */}
@@ -701,7 +771,8 @@ export const JobDetail: React.FC = () => {
               </div>
               <Button
                 onClick={handleSubmitReview}
-                disabled={isSubmittingReview || reviewRating < 1}
+                disabled={isSubmittingReview || reviewRating < 1 || !!networkMismatch}
+                title={mismatchTitle}
               >
                 {isSubmittingReview ? (
                   <Loader2 className="h-4 w-4 mr-2 animate-spin" />
@@ -763,8 +834,8 @@ export const JobDetail: React.FC = () => {
                     <CardTitle>Full Description</CardTitle>
                   </CardHeader>
                   <CardContent>
-                    <div className="prose prose-muted max-w-none whitespace-pre-wrap">
-                      {job.description}
+                    <div className="prose prose-muted max-w-none">
+                      <Markdown content={job.description} />
                     </div>
                   </CardContent>
                 </Card>
@@ -920,9 +991,9 @@ export const JobDetail: React.FC = () => {
                             </span>
                           </div>
                           {review.comment && (
-                            <p className="text-sm text-muted-foreground whitespace-pre-wrap">
-                              {review.comment}
-                            </p>
+                            <div className="text-sm text-muted-foreground">
+                              <Markdown content={review.comment} />
+                            </div>
                           )}
                         </div>
                       ))}
@@ -973,7 +1044,8 @@ export const JobDetail: React.FC = () => {
                         <Button
                           variant="outline"
                           size="sm"
-                          disabled={isActing}
+                          disabled={actionsDisabled}
+                          title={mismatchTitle}
                           className="w-full mt-1 border-destructive text-destructive hover:bg-destructive hover:text-destructive-foreground"
                           onClick={handleReclaimFunds}
                           aria-label="Reclaim escrowed funds from expired escrow"
@@ -1006,7 +1078,7 @@ export const JobDetail: React.FC = () => {
                     <h3 className="font-semibold mb-1">No Bids Yet</h3>
                     <p className="text-muted-foreground">Be the first to bid on this job!</p>
                     {canBid && (
-                      <Button onClick={() => setShowBidModal(true)} className="mt-4">
+                      <Button onClick={() => setShowBidModal(true)} disabled={!!networkMismatch} title={mismatchTitle} className="mt-4">
                         Place First Bid
                       </Button>
                     )}
@@ -1045,4 +1117,6 @@ export const JobDetail: React.FC = () => {
                                   })}
                                 </span>
                               </div>
-                              <p className="text-muted-foreground text
+                              <div className="text-muted-foreground text-sm">
+                                <Markdown content={bid.proposal} />
+                              </div>

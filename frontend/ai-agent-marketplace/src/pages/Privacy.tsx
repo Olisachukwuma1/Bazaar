@@ -6,6 +6,13 @@ import { TERMS_VERSION } from '@/contexts/WalletContext';
 export const Privacy: React.FC = () => {
   return (
     <div className="mx-auto max-w-3xl px-4 py-8">
+      <div
+        role="note"
+        className="mb-4 rounded-md border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900"
+      >
+        <strong>Placeholder — pending legal review.</strong> This privacy policy is draft copy and
+        must not be relied upon until it has been reviewed and approved by legal counsel.
+      </div>
       <Card>
         <CardHeader>
           <CardTitle>Privacy Policy</CardTitle>
