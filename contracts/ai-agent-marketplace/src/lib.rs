@@ -294,7 +294,7 @@ pub struct Config {
     pub usdc_token: Address,
     pub platform_fee_bps: u32, // Basis points (100 = 1%)
     pub min_job_budget: i128,
-    pub max_job_deadline_days: u64,
+    pub max_deadline_days: u64,
     pub dispute_window_days: u64,
     pub platform_fee_recipient: Address,
     /// #163: Address that receives platform fees (defaults to admin at init).
@@ -641,7 +641,7 @@ impl AiAgentMarketplace {
             usdc_token: usdc_token.clone(),
             platform_fee_bps,
             min_job_budget,
-            max_job_deadline_days,
+            max_deadline_days: max_job_deadline_days,
             dispute_window_days,
             platform_fee_recipient: platform_fee_recipient.clone(),
             treasury: platform_fee_recipient.clone(),
@@ -1254,7 +1254,7 @@ impl AiAgentMarketplace {
             return Err(Error::InsufficientEscrowBalance);
         }
 
-        if deadline_days > config.max_job_deadline_days || deadline_days == 0 {
+        if deadline_days > config.max_deadline_days || deadline_days == 0 {
             return Err(Error::InvalidDeadline);
         }
 
@@ -3773,13 +3773,13 @@ impl AiAgentMarketplace {
             config.min_job_budget = budget;
         }
         if let Some(days) = max_job_deadline_days {
-            if days != config.max_job_deadline_days {
+            if days != config.max_deadline_days {
                 env.events().publish(
                     (symbol_short!("config_upd"), symbol_short!("max_days")),
-                    (config.max_job_deadline_days, days),
+                    (config.max_deadline_days, days),
                 );
             }
-            config.max_job_deadline_days = days;
+            config.max_deadline_days = days;
         }
         if let Some(days) = dispute_window_days {
             if days != config.dispute_window_days {
@@ -4297,7 +4297,7 @@ impl AiAgentMarketplace {
     /// Rules:
     /// - `min_job_budget` must be strictly positive (`> 0`), otherwise
     ///   zero-value jobs would be allowed through.
-    /// - `max_job_deadline_days`, `dispute_window_days` and
+    /// - `max_deadline_days`, `dispute_window_days` and
     ///   `escrow_expiry_days` must be strictly positive (`> 0`); a zero
     ///   deadline cap would make `post_job` always fail.
     /// - `platform_fee_bps` and `platform_fee_bps_dispute` must be within
@@ -4312,7 +4312,7 @@ impl AiAgentMarketplace {
         if config.min_job_budget <= 0 {
             return Err(Error::InvalidConfig);
         }
-        if config.max_job_deadline_days == 0 {
+        if config.max_deadline_days == 0 {
             return Err(Error::InvalidConfig);
         }
         if config.dispute_window_days == 0 {
