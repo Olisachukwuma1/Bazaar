@@ -56,6 +56,8 @@ To filter by a specific job id, match the second topic segment against the job i
 | Event | Topics `(symbol, id[, address])` | Data payload |
 |-------|----------------------------------|--------------|
 | `job_new` | `(job_new, job_id)` | job parameters (client, budget, deadline, etc.) |
+| `cat_add` | `(cat_add)` | admin address and category name |
+| `cat_rem` | `(cat_rem)` | admin address and category name |
 | `bid_new` | `(bid_new, job_id, bidder_address)` | bid details (amount, terms, etc.) |
 | `bid_acc` | `(bid_acc, job_id, bidder_address)` | accepted bid details |
 | `job_done` | `(job_done, job_id)` | completion details / deliverables reference |
@@ -89,6 +91,14 @@ To filter by a specific job id, match the second topic segment against the job i
 #### Resolver assignment
 
 Disputes are assigned to one of the configured resolvers (managed by the admin). Only the assigned resolver or the admin can resolve a dispute; the assignment is recorded on the dispute record.
+
+## Job categories
+
+The admin manages the category registry with `add_category` and
+`remove_category`. `post_job_with_category` accepts only a registered category;
+the legacy `post_job` entrypoint uses the registered `Other` category. The
+paginated `get_jobs_by_category` index lists open job IDs and removes a job
+when it is cancelled or accepted.
 
 ## Migration Notes
 
