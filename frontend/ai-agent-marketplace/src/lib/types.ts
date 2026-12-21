@@ -284,6 +284,7 @@ export interface Job {
   client: string;
   title: string;
   description: string;
+  category: string;
   requiredSkills: string[];
   budget: number;
   /** Token contract address the job is priced and escrowed in. */
@@ -321,6 +322,10 @@ export interface Job {
    * jobs using a single lump-sum escrow.
    */
   milestones?: Milestone[];
+}
+
+export interface Category {
+  name: string;
 }
 
 export interface Review {
