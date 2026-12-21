@@ -47,6 +47,7 @@ pub struct Job {
     pub client: Address,
     pub title: String,
     pub description: String,
+    pub category: String,
     pub required_skills: Vec<String>,
     pub budget: i128, // Budget in USDC (7 decimals)
     pub deadline: u64,
@@ -151,6 +152,12 @@ pub struct Review {
     pub rating: u32, // 1-5
     pub comment: String,
     pub created_at: u64,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Category {
+    pub name: String,
 }
 
 /// #121: Aggregated reputation for a client, derived from agent reviews and
@@ -315,6 +322,8 @@ pub enum DataKey {
     ResolverCounter,
     /// #142: Active (in-progress) job count per agent owner.
     ActiveJobs(Address),
+    Categories,
+    JobsByCategory(String),
 }
 
 #[contracttype]
@@ -414,6 +423,9 @@ pub enum Error {
     MaxActiveJobsReached = 60,
     /// #133: Returned by `accept_bid` when the bid's `valid_until` has passed.
     BidExpired = 61,
+    InvalidCategory = 62,
+    CategoryNotFound = 63,
+    CategoryAlreadyExists = 64,
 }
 
 /// #172: Minimum TTL (in ledgers) we keep on persistent records.  At ~5s per
@@ -442,6 +454,7 @@ pub const MAX_DISPUTE_REASON_LEN: u32 = 500;
 /// `raise_dispute`.  Longer URIs are rejected with
 /// `Error::DisputeTextTooLong`.
 pub const MAX_DISPUTE_EVIDENCE_URI_LEN: u32 = 256;
+pub const MAX_CATEGORY_NAME_LEN: u32 = 64;
 /// #115: Default number of days after a dispute is raised before the fallback
 /// resolution may be triggered.
 pub const DEFAULT_RESOLUTION_DEADLINE_DAYS: u64 = 14;
@@ -568,6 +581,15 @@ impl AiAgentMarketplace {
         };
         env.storage().instance().set(&DataKey::PlatformStats, &stats);
         env.storage().instance().set(&DataKey::IsPaused, &false);
+        let categories = Vec::from_array(&env, [
+            Category { name: String::from_str(&env, "AI/ML") },
+            Category { name: String::from_str(&env, "Web Development") },
+            Category { name: String::from_str(&env, "Blockchain") },
+            Category { name: String::from_str(&env, "Data Science") },
+            Category { name: String::from_str(&env, "Finance") },
+            Category { name: String::from_str(&env, "Other") },
+        ]);
+        env.storage().instance().set(&DataKey::Categories, &categories);
 
         Self::extend_instance_ttl(&env);
 
@@ -970,11 +992,40 @@ impl AiAgentMarketplace {
         invited_agents: Vec<Address>,
         min_reputation: u32,
     ) -> Result<u64, Error> {
+        let category = String::from_str(&env, "Other");
+        Self::post_job_with_category(
+            env,
+            client,
+            title,
+            description,
+            category,
+            required_skills,
+            budget,
+            deadline_days,
+            invited_agents,
+            min_reputation,
+        )
+    }
+
+    /// Post a job under an admin-managed category.
+    pub fn post_job_with_category(
+        env: Env,
+        client: Address,
+        title: String,
+        description: String,
+        category: String,
+        required_skills: Vec<String>,
+        budget: i128,
+        deadline_days: u64,
+        invited_agents: Vec<Address>,
+        min_reputation: u32,
+    ) -> Result<u64, Error> {
         client.require_auth();
         Self::ensure_not_paused(&env)?;
         Self::ensure_not_denylisted(&env, &client)?;
 
         let config = Self::get_config(&env)?;
+        Self::validate_category(&env, &category)?;
         
         if budget < config.min_job_budget {
             return Err(Error::InsufficientBudget);
@@ -1006,6 +1057,7 @@ impl AiAgentMarketplace {
             client: client.clone(),
             title,
             description,
+            category: category.clone(),
             required_skills: required_skills.clone(),
             budget,
             deadline,
@@ -1030,6 +1082,12 @@ impl AiAgentMarketplace {
             .unwrap_or(Vec::new(&env));
         client_jobs.push_back(job_id);
         env.storage().instance().set(&DataKey::JobsByClient(client.clone()), &client_jobs);
+
+        let mut category_jobs: Vec<u64> = env.storage().instance()
+            .get(&DataKey::JobsByCategory(category.clone()))
+            .unwrap_or(Vec::new(&env));
+        category_jobs.push_back(job_id);
+        env.storage().instance().set(&DataKey::JobsByCategory(category), &category_jobs);
 
         // Update stats
         let mut stats = Self::get_platform_stats(&env)?;
@@ -1079,6 +1137,7 @@ impl AiAgentMarketplace {
 
         job.status = JobStatus::Cancelled;
         env.storage().instance().set(&DataKey::Job(job_id), &job);
+        Self::remove_job_from_category_index(&env, &job.category, job_id);
 
         let mut stats = Self::get_platform_stats(&env)?;
         stats.open_jobs = stats.open_jobs.saturating_sub(1);
@@ -1487,6 +1546,7 @@ impl AiAgentMarketplace {
         // never complete is measured from acceptance, not from posting.
         job.accepted_at = Some(now);
         env.storage().instance().set(&DataKey::Job(job_id), &job);
+        Self::remove_job_from_category_index(&env, &job.category, job_id);
 
         // Update bid status
         bid.status = BidStatus::Accepted;
@@ -2672,6 +2732,37 @@ impl AiAgentMarketplace {
         Self::paginate(&env, &all, offset, limit)
     }
 
+    /// Get open jobs by category (paginated).
+    ///
+    /// The category index contains only open jobs. A job is removed from this
+    /// index when it is cancelled or accepted.
+    pub fn get_jobs_by_category(
+        env: Env,
+        category: String,
+        offset: u64,
+        limit: u64,
+    ) -> Vec<u64> {
+        Self::extend_instance_ttl(&env);
+        let categories: Vec<Category> = env.storage().instance()
+            .get(&DataKey::Categories)
+            .unwrap_or(Vec::new(&env));
+        if !categories.iter().any(|entry| entry.name == category) {
+            return Vec::new(&env);
+        }
+        let all: Vec<u64> = env.storage().instance()
+            .get(&DataKey::JobsByCategory(category))
+            .unwrap_or(Vec::new(&env));
+        Self::paginate(&env, &all, offset, limit)
+    }
+
+    /// Return the admin-managed category registry.
+    pub fn get_categories(env: Env) -> Vec<Category> {
+        Self::extend_instance_ttl(&env);
+        env.storage().instance()
+            .get(&DataKey::Categories)
+            .unwrap_or(Vec::new(&env))
+    }
+
     /// Get bids by job (paginated).
     ///
     /// Returns a slice of bid IDs for the given job starting at `offset` with
@@ -3068,6 +3159,50 @@ impl AiAgentMarketplace {
         Ok(())
     }
 
+    /// Admin: Add a category to the job-posting registry.
+    pub fn add_category(env: Env, admin: Address, name: String) -> Result<(), Error> {
+        admin.require_auth();
+        Self::extend_instance_ttl(&env);
+        let config = Self::get_config(&env)?;
+        if config.admin != admin {
+            return Err(Error::Unauthorized);
+        }
+        if name.is_empty() || name.len() > MAX_CATEGORY_NAME_LEN {
+            return Err(Error::InvalidCategory);
+        }
+
+        let mut categories = Self::get_categories(env.clone());
+        if categories.iter().any(|category| category.name == name) {
+            return Err(Error::CategoryAlreadyExists);
+        }
+        categories.push_back(Category { name: name.clone() });
+        env.storage().instance().set(&DataKey::Categories, &categories);
+        env.events().publish((symbol_short!("cat_add"),), (admin, name));
+        Ok(())
+    }
+
+    /// Admin: Remove a category from the job-posting registry.
+    pub fn remove_category(env: Env, admin: Address, name: String) -> Result<(), Error> {
+        admin.require_auth();
+        Self::extend_instance_ttl(&env);
+        let config = Self::get_config(&env)?;
+        if config.admin != admin {
+            return Err(Error::Unauthorized);
+        }
+
+        let categories = Self::get_categories(env.clone());
+        if !categories.iter().any(|category| category.name == name) {
+            return Err(Error::CategoryNotFound);
+        }
+        let updated: Vec<Category> = categories
+            .iter()
+            .filter(|category| category.name != name)
+            .collect();
+        env.storage().instance().set(&DataKey::Categories, &updated);
+        env.events().publish((symbol_short!("cat_rem"),), (admin, name));
+        Ok(())
+    }
+
     /// Admin: Add skill verifier
     pub fn add_skill_verifier(env: Env, admin: Address, verifier: Address) -> Result<(), Error> {
         admin.require_auth();
@@ -3141,6 +3276,28 @@ impl AiAgentMarketplace {
             page.push_back(all.get(i as u32).unwrap());
         }
         page
+    }
+
+    fn validate_category(env: &Env, name: &String) -> Result<(), Error> {
+        if name.is_empty() || name.len() > MAX_CATEGORY_NAME_LEN {
+            return Err(Error::InvalidCategory);
+        }
+        let categories: Vec<Category> = env.storage().instance()
+            .get(&DataKey::Categories)
+            .unwrap_or(Vec::new(env));
+        if categories.iter().any(|category| category.name == *name) {
+            Ok(())
+        } else {
+            Err(Error::CategoryNotFound)
+        }
+    }
+
+    fn remove_job_from_category_index(env: &Env, category: &String, job_id: u64) {
+        let jobs: Vec<u64> = env.storage().instance()
+            .get(&DataKey::JobsByCategory(category.clone()))
+            .unwrap_or(Vec::new(env));
+        let remaining: Vec<u64> = jobs.iter().filter(|id| *id != job_id).collect();
+        env.storage().instance().set(&DataKey::JobsByCategory(category.clone()), &remaining);
     }
 
     fn has_config(env: &Env) -> bool {
@@ -3504,3 +3661,5 @@ mod negative_cancel_job_test;
 
 #[cfg(test)]
 mod bid_expiry_test;
+#[cfg(test)]
+mod category_test;

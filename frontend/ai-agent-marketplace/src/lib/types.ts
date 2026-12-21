@@ -115,6 +115,7 @@ export interface Job {
   client: string;
   title: string;
   description: string;
+  category: string;
   requiredSkills: string[];
   budget: number;
   deadline: number;
@@ -145,6 +146,10 @@ export interface Job {
   completedAt: number | null;
   deliverableHash: string | null;
   disputeRaised: boolean;
+}
+
+export interface Category {
+  name: string;
 }
 
 export interface Review {

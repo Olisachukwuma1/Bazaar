@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
@@ -44,6 +44,7 @@ const skillCategories = {
 const createJobSchema = z.object({
   title: z.string().min(5, 'Title must be at least 5 characters').max(100, 'Title too long'),
   description: z.string().min(50, 'Description must be at least 50 characters').max(5000, 'Description too long'),
+  category: z.string().min(1, 'Select a job category'),
   requiredSkills: z.array(z.string()).min(1, 'Select at least one required skill'),
   budget: z
     .string()
@@ -67,6 +68,7 @@ export const CreateJob: React.FC = () => {
   const { publicKey, isConnected, signTransaction } = useWallet();
   const { getContractClient } = useStellar();
   const [selectedSkills, setSelectedSkills] = useState<string[]>([]);
+  const [categories, setCategories] = useState<string[]>([]);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [expandedCategories, setExpandedCategories] = useState<string[]>(['Languages', 'AI/ML']);
   const [complianceError, setComplianceError] = useState<string | null>(null);
@@ -82,11 +84,38 @@ export const CreateJob: React.FC = () => {
     defaultValues: {
       title: '',
       description: '',
+      category: 'Other',
       requiredSkills: [],
       budget: '100',
       deadlineDays: 7,
     },
   });
+
+  useEffect(() => {
+    let active = true;
+    const client = getContractClient();
+    if (!client) return;
+    client.getCategories()
+      .then((registry) => {
+        if (active) {
+          const names = registry.map(({ name }) => name);
+          setCategories(names);
+          if (names.length > 0) {
+            setValue('category', names.includes('Other') ? 'Other' : names[0], {
+              shouldValidate: true,
+            });
+          }
+        }
+      })
+      .catch((error: unknown) => {
+        if (active) {
+          notify.error(error instanceof Error ? error.message : 'Failed to load job categories.');
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [getContractClient]);
 
   const budget = watch('budget');
   const deadlineDays = watch('deadlineDays');
@@ -150,11 +179,12 @@ export const CreateJob: React.FC = () => {
         return;
       }
 
-      // Builds, simulates, signs (Freighter) and submits the real `post_job`
+      // Builds, simulates, signs (Freighter) and submits the categorized job
       // transaction, then waits for confirmation before returning the job id.
       const jobId = await client.postJob(publicKey, signTransaction, {
         title: data.title,
         description: data.description,
+        category: data.category,
         requiredSkills: data.requiredSkills,
         budget: Number(parseUnits(data.budget)), // Convert to stroops
         deadlineDays: data.deadlineDays,
@@ -247,6 +277,33 @@ export const CreateJob: React.FC = () => {
                 {...register('description')}
                 error={errors.description?.message}
               />
+
+              <label className="block text-sm font-medium text-foreground">
+                Job category
+                <select
+                  {...register('category')}
+                  className="mt-1 block w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
+                  aria-invalid={Boolean(errors.category)}
+                  disabled={categories.length === 0}
+                >
+                  {categories.length === 0 ? (
+                    <option value="">No categories are configured</option>
+                  ) : null}
+                  {categories.map((category) => (
+                    <option key={category} value={category}>{category}</option>
+                  ))}
+                </select>
+                {errors.category && (
+                  <span className="mt-1 block text-sm text-destructive" role="alert">
+                    {errors.category.message}
+                  </span>
+                )}
+                {categories.length === 0 && (
+                  <span className="mt-1 block text-sm text-muted-foreground" role="status">
+                    No categories are available. Ask the marketplace admin to configure the category registry.
+                  </span>
+                )}
+              </label>
             </CardContent>
           </Card>
 
@@ -376,7 +433,12 @@ export const CreateJob: React.FC = () => {
             <Link to="/marketplace">
               <Button type="button" variant="outline">Cancel</Button>
             </Link>
-            <Button type="submit" className="w-full md:w-auto" disabled={isSubmitting} isLoading={isSubmitting}>
+            <Button
+              type="submit"
+              className="w-full md:w-auto"
+              disabled={isSubmitting || categories.length === 0}
+              isLoading={isSubmitting}
+            >
               <Send className="h-4 w-4 mr-2" />
               Post Job
             </Button>
