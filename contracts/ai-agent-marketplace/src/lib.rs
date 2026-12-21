@@ -65,6 +65,7 @@ pub struct Job {
     pub deadline: u64,
     pub status: JobStatus,
     pub assigned_agent: Option<Address>,
+    pub referrer: Option<Address>,
     // NOTE: bids are stored separately under DataKey::Bid(bid_id) and indexed
     // via DataKey::BidsByJob(job_id).  Use get_bids_by_job() to fetch them.
     pub escrow_amount: i128,
@@ -258,6 +259,7 @@ pub struct Config {
     pub dispute_resolver: Address, // DAO or multisig
     pub min_agent_reputation_to_bid: u32,
     pub platform_fee_bps_dispute: u32, // Higher fee for disputes
+    pub referral_share_bps: u32,
     pub escrow_expiry_days: u64,
     /// #115: Number of days after a dispute is raised before anyone may call
     /// `claim_after_resolver_timeout` to apply the fallback resolution.
@@ -596,6 +598,7 @@ impl AiAgentMarketplace {
             dispute_resolver: dispute_resolver.clone(),
             min_agent_reputation_to_bid,
             platform_fee_bps_dispute,
+            referral_share_bps: 0,
             escrow_expiry_days,
             resolution_deadline_days: DEFAULT_RESOLUTION_DEADLINE_DAYS,
             resolver_timeout_agent_pct: DEFAULT_RESOLVER_TIMEOUT_AGENT_PCT,
@@ -1106,6 +1109,59 @@ impl AiAgentMarketplace {
         invited_agents: Vec<Address>,
         min_reputation: u32,
     ) -> Result<u64, Error> {
+        Self::post_job_internal(
+            env,
+            client,
+            title,
+            description,
+            required_skills,
+            budget,
+            deadline_days,
+            invited_agents,
+            min_reputation,
+            None,
+        )
+    }
+
+    /// Post a new job with a referral recipient.
+    pub fn post_job_with_referrer(
+        env: Env,
+        client: Address,
+        title: String,
+        description: String,
+        required_skills: Vec<String>,
+        budget: i128,
+        deadline_days: u64,
+        invited_agents: Vec<Address>,
+        min_reputation: u32,
+        referrer: Address,
+    ) -> Result<u64, Error> {
+        Self::post_job_internal(
+            env,
+            client,
+            title,
+            description,
+            required_skills,
+            budget,
+            deadline_days,
+            invited_agents,
+            min_reputation,
+            Some(referrer),
+        )
+    }
+
+    fn post_job_internal(
+        env: Env,
+        client: Address,
+        title: String,
+        description: String,
+        required_skills: Vec<String>,
+        budget: i128,
+        deadline_days: u64,
+        _invited_agents: Vec<Address>,
+        min_reputation: u32,
+        referrer: Option<Address>,
+    ) -> Result<u64, Error> {
         client.require_auth();
         Self::ensure_not_paused(&env)?;
         Self::ensure_not_denylisted(&env, &client)?;
@@ -1161,6 +1217,7 @@ impl AiAgentMarketplace {
             deadline,
             status: JobStatus::Open,
             assigned_agent: None,
+            referrer,
             escrow_amount: 0,
             created_at: now,
             accepted_at: None,
@@ -1690,13 +1747,18 @@ impl AiAgentMarketplace {
         updated_config.total_locked_escrow += escrow_amount;
         env.storage().instance().set(&DataKey::Config, &updated_config);
 
-        // ----- Interactions: two direct transfers, fee moved only once -----
+        // ----- Interactions: fee and bid amount are transferred separately -----
         // #130: transfer the fee directly from the client to the recipient and
         // the bid amount directly from the client into escrow, instead of
         // pulling bid+fee in and pushing the fee back out.
         let usdc_client = TokenClient::new(&env, &config.usdc_token);
-        if platform_fee > 0 {
-            usdc_client.transfer(&client, &config.treasury, &platform_fee);
+        if treasury_fee > 0 {
+            usdc_client.transfer(&client, &config.treasury, &treasury_fee);
+        }
+        if referral_fee > 0 {
+            if let Some(referrer) = job.referrer.as_ref() {
+                usdc_client.transfer(&client, referrer, &referral_fee);
+            }
         }
         usdc_client.transfer(&client, &env.current_contract_address(), &bid.amount);
 
@@ -4059,6 +4121,9 @@ impl AiAgentMarketplace {
             return Err(Error::InvalidConfig);
         }
         if config.platform_fee_bps_dispute > MAX_FEE_BPS {
+            return Err(Error::InvalidConfig);
+        }
+        if config.referral_share_bps > MAX_REFERRAL_SHARE_BPS {
             return Err(Error::InvalidConfig);
         }
         if config.min_agent_reputation_to_bid > 100 {
