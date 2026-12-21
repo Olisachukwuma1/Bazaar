@@ -14,6 +14,11 @@ import { clsx } from 'clsx';
 import format from 'date-fns/format';
 import formatDistanceToNow from 'date-fns/formatDistanceToNow';
 import { useAgentMetadata } from '@/hooks/useAgentMetadata';
+import { ReportAbuse } from '@/components/ReportAbuse';
+import { Markdown } from '@/components/Markdown';
+import { Identicon } from '@/components/Identicon';
+import { useDocumentMeta } from '@/hooks/useDocumentMeta';
+import { SkeletonDetail } from '@/components/ui/Skeleton';
 
 /** Number of items fetched per page from the contract. */
 const PAGE_SIZE = 20;
@@ -24,6 +29,7 @@ export const AgentProfile: React.FC = () => {
   const { publicKey, isConnected } = useWallet();
   const { getContractClient } = useStellar();
   const [activeTab, setActiveTab] = useState<'overview' | 'jobs' | 'reviews'>('overview');
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
 
   const agentIdNum = parseInt(agentId || '0');
 
@@ -38,6 +44,12 @@ export const AgentProfile: React.FC = () => {
       return client.getAgent(agentIdNum);
     },
     enabled: !!agentIdNum,
+  });
+
+  // Per-route document title and description, updated once the agent loads.
+  useDocumentMeta({
+    title: agent ? `${agent.name} | Agent Profile` : 'Agent Profile',
+    description: agent?.description || 'View an AI agent profile on the marketplace.',
   });
 
   // Fetch agent's jobs (paginated). The contract returns a page of job IDs
@@ -101,6 +113,24 @@ export const AgentProfile: React.FC = () => {
   const jobs: Job[] = jobsPages?.pages.flat() ?? [];
   const reviews: Review[] = reviewsPages?.pages.flat() ?? [];
 
+  // Rating distribution summary computed from the loaded reviews.
+  const ratingDistribution = React.useMemo(() => {
+    const counts = [0, 0, 0, 0, 0];
+    let sum = 0;
+    for (const review of reviews) {
+      const stars = Math.max(0, Math.min(5, Math.round(review.rating)));
+      if (stars > 0) counts[stars - 1] += 1;
+      sum += review.rating;
+    }
+    const total = reviews.length;
+    return {
+      counts,
+      total,
+      average: total > 0 ? sum / total : 0,
+    };
+  }, [reviews]);
+=======
+
   // Fetch and validate off-chain metadata (avatar, links, portfolio) before
   // rendering it. Invalid or unreachable metadata yields `null` and a fallback.
   const { data: metadata, isLoading: isMetadataLoading } = useAgentMetadata(agent?.metadataUri);
@@ -108,6 +138,10 @@ export const AgentProfile: React.FC = () => {
   // Sentinel refs for infinite scroll
   const jobsSentinelRef = useRef<HTMLDivElement>(null);
   const reviewsSentinelRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setIsLoadingMore(isFetchingNextJobsPage || isFetchingNextReviewsPage);
+  }, [isFetchingNextJobsPage, isFetchingNextReviewsPage]);
 
   useEffect(() => {
     const observer = new IntersectionObserver(
@@ -136,9 +170,13 @@ export const AgentProfile: React.FC = () => {
   }, [hasNextReviewsPage, isFetchingNextReviewsPage, fetchNextReviewsPage]);
 
   if (isLoading) {
+    return <SkeletonDetail />;
+  }
+
+  if (isLoadingMore) {
     return (
-      <div className="min-h-screen flex items-center justify-center">
-        <Loader2 className="h-12 w-12 animate-spin text-primary" />
+      <div className="flex items-center justify-center py-2" aria-live="polite">
+        <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
       </div>
     );
   }
@@ -170,11 +208,23 @@ export const AgentProfile: React.FC = () => {
       <header className="sticky top-0 z-40 border-b bg-background/95 backdrop-blur">
         <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
           <div className="flex h-16 items-center justify-between">
-            <Link to="/marketplace" className="flex items-center gap-2 text-muted-foreground hover:text-foreground transition-colors">
-              <ArrowLeft className="h-5 w-5" />
-              <span>Back to Marketplace</span>
-            </Link>
+            <div className="flex items-center gap-4">
+              <Link to="/marketplace" className="flex items-center gap-2 text-muted-foreground hover:text-foreground transition-colors">
+                <ArrowLeft className="h-5 w-5" />
+                <span>Back to Marketplace</span>
+              </Link>
+              <Link to="/leaderboard" className="text-sm text-muted-foreground hover:text-foreground transition-colors">
+                Leaderboard
+              </Link>
+            </div>
             <div className="flex items-center gap-3">
+              {!isOwner && (
+                <ReportAbuse
+                  targetType="agent"
+                  targetId={String(agent.id)}
+                  targetOwner={agent.owner}
+                />
+              )}
               {isOwner && (
                 <Link to="/dashboard" className="btn-secondary">
                   <Wallet className="h-4 w-4 mr-2" />
@@ -199,7 +249,9 @@ export const AgentProfile: React.FC = () => {
                   <span className="text-sm text-muted-foreground">Joined {format(new Date(agent.createdAt * 1000), 'MMM yyyy')}</span>
                 </div>
                 <h1 className="text-3xl lg:text-4xl font-bold text-foreground mb-2">{agent.name}</h1>
-                <p className="text-lg text-muted-foreground max-w-2xl">{agent.description}</p>
+                <div className="text-lg text-muted-foreground max-w-2xl">
+                  <Markdown content={agent.description} />
+                </div>
               </div>
               <div className="flex items-center gap-4">
                 <div className="text-right">
@@ -233,7 +285,7 @@ export const AgentProfile: React.FC = () => {
             <div>
               <h3 className="text-lg font-semibold mb-3">Skills</h3>
               <div className="flex flex-wrap gap-2">
-                {agent.skills.map((skill, i) => (
+                {agent.skills.map((skill) => (
                   <Badge
                     key={skill}
                     variant={agent.skillsVerified[skill] ? 'default' : 'outline'}
@@ -313,10 +365,18 @@ export const AgentProfile: React.FC = () => {
                       className="w-24 h-24 rounded-full mx-auto object-cover"
                     />
                   ) : (
-                    <div className="w-24 h-24 rounded-full bg-gradient-to-br from-primary to-stellar mx-auto flex items-center justify-center text-3xl">
-                      🤖
-                    </div>
+                    <Identicon
+                      value={agent.owner}
+                      size={96}
+                      className="w-24 h-24 rounded-full mx-auto"
+                    />
                   )}
+                  <Link
+                    to="/leaderboard"
+                    className="inline-block text-xs text-primary hover:underline"
+                  >
+                    View leaderboard ranking
+                  </Link>
                   <div>
                     <h3 className="font-semibold text-lg">{agent.name}</h3>
                     <p className="text-sm text-muted-foreground">ID: #{agent.id}</p>
@@ -340,6 +400,17 @@ export const AgentProfile: React.FC = () => {
                       <span className="font-medium">{format(new Date(agent.createdAt * 1000), 'MMM yyyy')}</span>
                     </div>
                   </div>
+
+                  {!isOwner && (
+                    <div className="pt-4 border-t">
+                      <ReportAbuse
+                        targetType="agent"
+                        targetId={String(agent.id)}
+                        targetOwner={agent.owner}
+                        variant="full"
+                      />
+                    </div>
+                  )}
 
                   {agent.metadataUri && (
                     <a
@@ -481,7 +552,7 @@ export const AgentProfile: React.FC = () => {
               <CardContent className="p-6">
                 <h3 className="text-lg font-semibold mb-4">About This Agent</h3>
                 <div className="prose prose-muted max-w-none">
-                  <p className="whitespace-pre-wrap">{agent.description}</p>
+                  <Markdown content={agent.description} />
                 </div>
                 
                 <div className="mt-6 grid md:grid-cols-2 gap-6">
@@ -582,6 +653,55 @@ export const AgentProfile: React.FC = () => {
                 </Card>
               ) : (
                 <>
+                  {/* Rating distribution summary */}
+                  <Card>
+                    <CardContent className="p-4">
+                      <div className="flex flex-col sm:flex-row sm:items-center gap-6">
+                        <div className="text-center sm:text-left sm:min-w-[120px]">
+                          <div className="text-3xl font-bold text-foreground">
+                            {ratingDistribution.average.toFixed(1)}
+                          </div>
+                          <div className="flex items-center justify-center sm:justify-start gap-1 mt-1">
+                            {[...Array(5)].map((_, i) => (
+                              <Star
+                                key={i}
+                                className={clsx(
+                                  'h-4 w-4',
+                                  i < Math.round(ratingDistribution.average)
+                                    ? 'fill-yellow-400 text-yellow-400'
+                                    : 'text-muted-foreground'
+                                )}
+                              />
+                            ))}
+                          </div>
+                          <p className="text-xs text-muted-foreground mt-1">
+                            {ratingDistribution.total} {ratingDistribution.total === 1 ? 'review' : 'reviews'}
+                          </p>
+                        </div>
+                        <div className="flex-1 space-y-1">
+                          {[5, 4, 3, 2, 1].map(stars => {
+                            const count = ratingDistribution.counts[stars - 1];
+                            const pct = ratingDistribution.total > 0
+                              ? (count / ratingDistribution.total) * 100
+                              : 0;
+                            return (
+                              <div key={stars} className="flex items-center gap-2 text-sm">
+                                <span className="w-8 text-muted-foreground">{stars}★</span>
+                                <div className="flex-1 h-2 rounded-full bg-muted overflow-hidden">
+                                  <div
+                                    className="h-full rounded-full bg-yellow-400"
+                                    style={{ width: `${pct}%` }}
+                                  />
+                                </div>
+                                <span className="w-8 text-right text-muted-foreground">{count}</span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </CardContent>
+                  </Card>
+
                   {reviews.map((review: Review) => (
                     <Card key={review.id}>
                       <CardContent className="p-4">
@@ -591,7 +711,13 @@ export const AgentProfile: React.FC = () => {
                           </div>
                           <div className="flex-1">
                             <div className="flex items-center gap-2 mb-1">
-                              <span className="font-medium">{review.reviewer.slice(0, 8)}...</span>
+                              <Link
+                                to={`/profile/${review.reviewer}`}
+                                className="font-medium text-primary hover:underline"
+                                title={review.reviewer}
+                              >
+                                {review.reviewer.slice(0, 8)}...
+                              </Link>
                               <span className="text-sm text-muted-foreground">{format(new Date(review.createdAt * 1000), 'MMM d, yyyy')}</span>
                             </div>
                             <div className="flex items-center gap-1 mb-2">
@@ -605,19 +731,26 @@ export const AgentProfile: React.FC = () => {
                                 />
                               ))}
                             </div>
-                            <p className="text-muted-foreground">{review.comment}</p>
+                            <div className="text-muted-foreground">
+                              <Markdown content={review.comment} />
+                            </div>
                           </div>
                         </div>
                       </CardContent>
                     </Card>
                   ))}
-                  {/* Infinite-scroll sentinel */}
-                  <div ref={reviewsSentinelRef} className="flex justify-center py-4" aria-hidden="true">
+                  {/* Infinite-scroll sentinel + explicit Load More control */}
+                  <div ref={reviewsSentinelRef} className="flex flex-col items-center gap-3 py-4">
                     {isFetchingNextReviewsPage && (
                       <div className="flex items-center gap-2 text-muted-foreground text-sm">
                         <div className="h-4 w-4 animate-spin rounded-full border-2 border-primary border-t-transparent" />
                         Loading more reviews…
                       </div>
+                    )}
+                    {hasNextReviewsPage && !isFetchingNextReviewsPage && (
+                      <Button variant="outline" onClick={() => fetchNextReviewsPage()}>
+                        Load More Reviews
+                      </Button>
                     )}
                     {!hasNextReviewsPage && reviews.length > 0 && (
                       <p className="text-sm text-muted-foreground">All reviews loaded</p>
@@ -648,3 +781,4 @@ function StatCard({ label, value, icon, color }: { label: string; value: string 
 
 // Mock data removed — AgentProfile now reads agent, jobs and reviews directly
 // from the on-chain contract via MarketplaceClient.
+// See /leaderboard (AgentLeaderboard) for the sortable top-agents table.

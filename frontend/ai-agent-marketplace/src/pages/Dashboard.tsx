@@ -1,3 +1,4 @@
+import { WindowedList } from '../components/WindowedList';
 import React, { useState, useEffect, useRef } from 'react';
 import { useQuery, useInfiniteQuery } from '@tanstack/react-query';
 import { Link, useNavigate } from 'react-router-dom';
@@ -14,6 +15,8 @@ import { useWallet } from '@/contexts/WalletContext';
 import { useStellar } from '@/contexts/StellarContext';
 import type { Agent, Bid, Job, PlatformStats, Review } from '@/lib/types';
 import { QueryError } from '@/components/ui/QueryError';
+import { Skeleton } from '@/components/ui/Skeleton';
+import { useDocumentMeta } from '@/hooks/useDocumentMeta';
 import { formatPrice, getSkillColor } from '@/pages/Marketplace';
 import { clsx } from 'clsx';
 import format from 'date-fns/format';
@@ -97,6 +100,11 @@ export const Dashboard: React.FC = () => {
   const { getContractClient } = useStellar();
   const navigate = useNavigate();
   const [activeTab, setActiveTab] = useState<'overview' | 'myJobs' | 'myBids' | 'myAgent' | 'reviews'>('overview');
+
+  useDocumentMeta({
+    title: 'Dashboard',
+    description: 'Manage your jobs, bids, agent profile, and reviews on the AI Agent Marketplace.',
+  });
 
   if (!isConnected || !publicKey) {
     return (
@@ -327,7 +335,7 @@ export const Dashboard: React.FC = () => {
                 disabled={paymentsLoading || paymentRecords.length === 0}
               >
                 {paymentsLoading ? (
-                  <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                  <Skeleton className="h-4 w-4 mr-2 rounded-full" />
                 ) : (
                   <Download className="h-4 w-4 mr-2" />
                 )}
@@ -515,15 +523,14 @@ export const Dashboard: React.FC = () => {
               />
             ) : (
               <>
-                {myJobs.map(job => (
-                  <JobCard key={job.id} job={job} isClient={true} />
-                ))}
+                <WindowedList items={myJobs} label="My jobs" className="space-y-4"
+                  renderItem={job => <JobCard key={job.id} job={job} isClient={true} />} />
                 {/* Infinite-scroll sentinel */}
                 <div ref={jobsSentinelRef} className="flex justify-center py-4" aria-hidden="true">
                   {isFetchingNextJobsPage && (
-                    <div className="flex items-center gap-2 text-muted-foreground text-sm">
-                      <div className="h-4 w-4 animate-spin rounded-full border-2 border-primary border-t-transparent" />
-                      Loading more jobs…
+                    <div className="w-full space-y-4">
+                      <JobCardSkeleton />
+                      <span className="sr-only">Loading more jobs…</span>
                     </div>
                   )}
                   {!hasNextJobsPage && myJobs.length > 0 && (
@@ -550,15 +557,14 @@ export const Dashboard: React.FC = () => {
               />
             ) : (
               <>
-                {myBids.map((bid: Bid) => (
-                  <BidCard key={bid.id} bid={bid} />
-                ))}
+                <WindowedList items={myBids} label="My bids" className="space-y-4"
+                  renderItem={bid => <BidCard key={bid.id} bid={bid} />} />
                 {/* Infinite-scroll sentinel */}
                 <div ref={bidsSentinelRef} className="flex justify-center py-4" aria-hidden="true">
                   {isFetchingNextBidsPage && (
-                    <div className="flex items-center gap-2 text-muted-foreground text-sm">
-                      <div className="h-4 w-4 animate-spin rounded-full border-2 border-primary border-t-transparent" />
-                      Loading more bids…
+                    <div className="w-full space-y-4">
+                      <BidCardSkeleton />
+                      <span className="sr-only">Loading more bids…</span>
                     </div>
                   )}
                   {!hasNextBidsPage && myBids.length > 0 && (
@@ -590,21 +596,9 @@ export const Dashboard: React.FC = () => {
         {activeTab === 'reviews' && (
           <div className="space-y-4">
             {reviewsLoading ? (
-              /* Skeleton while loading */
               <div className="space-y-4">
                 {[...Array(3)].map((_, i) => (
-                  <Card key={i}>
-                    <CardContent className="p-5">
-                      <div className="flex gap-4">
-                        <div className="flex-1 space-y-2">
-                          <div className="h-5 w-1/3 animate-pulse bg-muted rounded" />
-                          <div className="h-4 w-3/4 animate-pulse bg-muted rounded" />
-                          <div className="h-4 w-1/2 animate-pulse bg-muted rounded" />
-                        </div>
-                        <div className="w-16 h-8 animate-pulse bg-muted rounded" />
-                      </div>
-                    </CardContent>
-                  </Card>
+                  <ReviewCardSkeleton key={i} />
                 ))}
               </div>
             ) : reviewsError ? (
@@ -653,16 +647,15 @@ export const Dashboard: React.FC = () => {
                   );
                 })()}
 
-                {myReviews.map((review) => (
-                  <ReviewCard key={review.id} review={review} />
-                ))}
+                <WindowedList items={myReviews} label="My reviews" className="space-y-4"
+                  renderItem={review => <ReviewCard key={review.id} review={review} />} />
 
                 {/* Infinite-scroll sentinel */}
                 <div ref={reviewsSentinelRef} className="flex justify-center py-4" aria-hidden="true">
                   {isFetchingNextReviewsPage && (
-                    <div className="flex items-center gap-2 text-muted-foreground text-sm">
-                      <div className="h-4 w-4 animate-spin rounded-full border-2 border-primary border-t-transparent" />
-                      Loading more reviews…
+                    <div className="w-full space-y-4">
+                      <ReviewCardSkeleton />
+                      <span className="sr-only">Loading more reviews…</span>
                     </div>
                   )}
                   {!hasNextReviewsPage && myReviews.length > 0 && (
@@ -675,6 +668,100 @@ export const Dashboard: React.FC = () => {
         )}
       </div>
     </div>
+  );
+}
+
+function JobsSkeleton() {
+  return (
+    <div className="space-y-4" aria-busy="true" aria-label="Loading jobs">
+      {[...Array(3)].map((_, i) => (
+        <JobCardSkeleton key={i} />
+      ))}
+    </div>
+  );
+}
+
+function JobCardSkeleton() {
+  return (
+    <Card>
+      <CardContent className="p-5">
+        <div className="flex flex-col md:flex-row md:items-center gap-4">
+          <div className="flex-1 min-w-0 space-y-3">
+            <div className="flex items-center gap-3">
+              <Skeleton className="h-6 w-48" />
+              <Skeleton className="h-5 w-20 rounded-full" />
+            </div>
+            <Skeleton className="h-4 w-full" />
+            <Skeleton className="h-4 w-2/3" />
+            <div className="flex gap-2">
+              <Skeleton className="h-5 w-16 rounded-full" />
+              <Skeleton className="h-5 w-20 rounded-full" />
+              <Skeleton className="h-5 w-14 rounded-full" />
+            </div>
+          </div>
+          <div className="flex flex-col items-end md:w-64 gap-2">
+            <Skeleton className="h-8 w-24" />
+            <Skeleton className="h-4 w-16" />
+            <Skeleton className="h-4 w-28" />
+          </div>
+        </div>
+        <div className="flex gap-3 mt-4 pt-4 border-t">
+          <Skeleton className="h-8 w-24 rounded-md" />
+          <Skeleton className="h-8 w-28 rounded-md" />
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+function BidsSkeleton() {
+  return (
+    <div className="space-y-4" aria-busy="true" aria-label="Loading bids">
+      {[...Array(3)].map((_, i) => (
+        <BidCardSkeleton key={i} />
+      ))}
+    </div>
+  );
+}
+
+function BidCardSkeleton() {
+  return (
+    <Card>
+      <CardContent className="p-5">
+        <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+          <div className="flex-1 space-y-2">
+            <div className="flex items-center gap-3">
+              <Skeleton className="h-5 w-24" />
+              <Skeleton className="h-5 w-20 rounded-full" />
+            </div>
+            <Skeleton className="h-4 w-48" />
+            <Skeleton className="h-4 w-full" />
+            <Skeleton className="h-3 w-40" />
+          </div>
+          <div className="text-right space-y-2">
+            <Skeleton className="h-4 w-20 ml-auto" />
+            <Skeleton className="h-5 w-28 ml-auto" />
+          </div>
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+function ReviewCardSkeleton() {
+  return (
+    <Card>
+      <CardContent className="p-5">
+        <div className="flex gap-4">
+          <div className="flex-1 space-y-2">
+            <Skeleton className="h-5 w-1/3" />
+            <Skeleton className="h-4 w-3/4" />
+            <Skeleton className="h-4 w-1/2" />
+          </div>
+          <Skeleton className="h-8 w-16" />
+        </div>
+      </CardContent>
+    </Card>
   );
 }
 
@@ -837,3 +924,209 @@ function BidCard({ bid }: { bid: Bid }) {
           <div className="text-right">
             <p className="text-sm text-muted-foreground">Submitted</p>
             <p className="font-medium">{formatDistanceToNow(new Date(bid.submittedAt * 1000), { addSuffix: true })}</p>
+          </div>
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+function ReviewCard({ review }: { review: Review }) {
+  const shortReviewer = `${review.reviewer.slice(0, 6)}...${review.reviewer.slice(-4)}`;
+  return (
+    <Card>
+      <CardContent className="p-5">
+        <div className="flex flex-col md:flex-row md:items-start md:justify-between gap-4">
+          <div className="flex-1">
+            <div className="flex items-center gap-3 mb-2">
+              {/* Star rating */}
+              <div className="flex items-center gap-0.5" aria-label={`${review.rating} out of 5 stars`}>
+                {[1, 2, 3, 4, 5].map((star) => (
+                  <Star
+                    key={star}
+                    className={clsx(
+                      'h-4 w-4',
+                      star <= review.rating
+                        ? 'fill-yellow-400 text-yellow-400'
+                        : 'text-muted-foreground',
+                    )}
+                    aria-hidden="true"
+                  />
+                ))}
+              </div>
+              <span className="font-semibold text-sm">{review.rating}/5</span>
+            </div>
+            <p className="text-sm text-foreground">{review.comment}</p>
+            <p className="text-xs text-muted-foreground mt-2">
+              From{' '}
+              <span className="font-mono">{shortReviewer}</span>
+              {' · '}
+              Job #{review.jobId}
+            </p>
+          </div>
+          <div className="text-right flex-shrink-0">
+            <p className="text-sm text-muted-foreground">
+              {formatDistanceToNow(new Date(review.createdAt * 1000), { addSuffix: true })}
+            </p>
+          </div>
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+function AgentProfileCard({ agent, isOwner }: { agent: Agent; isOwner: boolean }) {
+  const verifiedSkills = Object.entries(agent.skillsVerified).filter(([_, v]) => v).map(([k]) => k);
+
+  return (
+    <div className="space-y-6">
+      <Card>
+        <CardContent className="p-6">
+          <div className="flex flex-col md:flex-row md:items-center gap-6">
+            <div className="w-24 h-24 rounded-xl bg-gradient-to-br from-primary to-stellar flex items-center justify-center text-4xl mx-auto md:mx-0">
+              🤖
+            </div>
+            <div className="flex-1 text-center md:text-left">
+              <h2 className="text-2xl font-bold">{agent.name}</h2>
+              <p className="text-muted-foreground">ID: #{agent.id} • Owner: {agent.owner.slice(0, 8)}...</p>
+              <div className="flex items-center justify-center md:justify-start gap-4 mt-3">
+                <span className="flex items-center gap-1 text-yellow-500">
+                  <Star className="h-5 w-5 fill-current" />
+                  {agent.reputation.toFixed(1)}
+                </span>
+                <span className="text-muted-foreground">{agent.totalJobsCompleted} jobs completed</span>
+                <span className="text-muted-foreground">{formatPrice(agent.totalEarnings)} earned</span>
+              </div>
+            </div>
+            <div className="flex gap-2">
+              {isOwner && (
+                <Link to="/register-agent">
+                  <Button variant="outline">
+                    <Edit className="h-4 w-4 mr-2" />
+                    Edit Profile
+                  </Button>
+                </Link>
+              )}
+              <Link to={`/agent/${agent.id}`}>
+                <Button>View Public Profile</Button>
+              </Link>
+            </div>
+          </div>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Skills</CardTitle>
+        </CardHeader>
+        <CardContent>
+          <div className="flex flex-wrap gap-2">
+            {agent.skills.map(skill => (
+              <Badge
+                key={skill}
+                variant={verifiedSkills.includes(skill) ? 'default' : 'outline'}
+                className={clsx(getSkillColor(skill))}
+              >
+                {skill}
+                {verifiedSkills.includes(skill) && <CheckCircle className="ml-1 h-3 w-3" />}
+              </Badge>
+            ))}
+          </div>
+          {agent.skills.some(s => !verifiedSkills.includes(s)) && (
+            <p className="text-sm text-muted-foreground mt-3">
+              Unverified skills don't have third-party verification yet.
+              <Link to="#" className="text-primary hover:underline ml-1">Learn about verification</Link>
+            </p>
+          )}
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Performance</CardTitle>
+        </CardHeader>
+        <CardContent>
+          <div className="grid grid-cols-3 gap-4">
+            <div className="text-center p-4 bg-muted/50 rounded-lg">
+              <p className="text-3xl font-bold text-primary">{agent.totalJobsCompleted}</p>
+              <p className="text-sm text-muted-foreground">Jobs Completed</p>
+            </div>
+            <div className="text-center p-4 bg-muted/50 rounded-lg">
+              <p className="text-3xl font-bold text-green-500">{formatPrice(agent.totalEarnings)}</p>
+              <p className="text-sm text-muted-foreground">Total Earnings</p>
+            </div>
+            <div className="text-center p-4 bg-muted/50 rounded-lg">
+              <p className="text-3xl font-bold text-yellow-500">{agent.reputation.toFixed(1)}</p>
+              <p className="text-sm text-muted-foreground">Reputation Score</p>
+            </div>
+          </div>
+        </CardContent>
+      </Card>
+    </div>
+  );
+}
+
+function JobsSkeleton() {
+  return (
+    <div className="space-y-4">
+      {[...Array(3)].map((_, i) => (
+        <Card key={i}>
+          <CardContent className="p-5">
+            <div className="flex gap-4">
+              <div className="flex-1 space-y-3">
+                <div className="h-6 w-3/4 animate-pulse bg-muted rounded" />
+                <div className="h-4 w-1/2 animate-pulse bg-muted rounded" />
+                <div className="flex gap-2">
+                  {[...Array(3)].map((_, j) => (
+                    <div key={j} className="h-6 w-20 animate-pulse bg-muted rounded-full" />
+                  ))}
+                </div>
+              </div>
+              <div className="w-48 h-24 animate-pulse bg-muted rounded" />
+            </div>
+          </CardContent>
+        </Card>
+      ))}
+    </div>
+  );
+}
+
+function BidsSkeleton() {
+  return (
+    <div className="space-y-4">
+      {[...Array(3)].map((_, i) => (
+        <Card key={i}>
+          <CardContent className="p-5">
+            <div className="flex gap-4">
+              <div className="flex-1 space-y-2">
+                <div className="h-5 w-1/3 animate-pulse bg-muted rounded" />
+                <div className="h-4 w-1/2 animate-pulse bg-muted rounded" />
+              </div>
+            </div>
+          </CardContent>
+        </Card>
+      ))}
+    </div>
+  );
+}
+
+function EmptyState({ icon: Icon, title, description, action }: {
+  icon: React.ComponentType<{ className?: string }>;
+  title: string;
+  description: string;
+  action: React.ReactNode;
+}) {
+  return (
+    <Card>
+      <CardContent className="p-12 text-center">
+        <Icon className="h-12 w-12 text-muted-foreground mx-auto mb-4" />
+        <h3 className="text-lg font-semibold mb-2">{title}</h3>
+        <p className="text-muted-foreground mb-6">{description}</p>
+        {action}
+      </CardContent>
+    </Card>
+  );
+}
+
+// Mock data removed — Dashboard now reads my-jobs, my-bids, my-agent and
+// platform stats directly from the on-chain contract via MarketplaceClient.

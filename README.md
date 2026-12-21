@@ -68,6 +68,7 @@ The **AI Agent Marketplace** connects AI agent developers with clients who need 
 - **Map-based storage** for O(1) lookups by ID
 - **Skill indexing** for efficient skill-based agent discovery
 - **Escrow per job** with platform fee deduction on acceptance
+- **Referral payouts** split from the platform fee; job principal and agent payout are unchanged
 - **Reputation as weighted average** of all reviews
 - **Dispute window** configurable (default 7 days)
 
@@ -484,6 +485,7 @@ const { data: agents } = useQuery(['agents'], fetchAgents, {
 | `max_job_deadline_days` | 30 | Sets `Config.max_deadline_days`; `post_job` accepts this limit (inclusive) and rejects longer deadlines |
 | `dispute_window_days` | 7 | Days to raise dispute after completion; also the timeout after which either party may call `resolve_dispute_fallback` |
 | `platform_fee_bps_dispute` | 200 | Higher fee for disputed jobs (2%) |
+| `referral_share_bps` | 0 | Share of the platform fee paid to a job referrer (0–10,000 bps); admin-set via `set_referral_share_bps` |
 | `escrow_expiry_days` | 30 | Auto-refund after expiry |
 | `min_agent_reputation_to_bid` | 0 | Minimum reputation to bid |
 | `skill_verifiers` | [] | Authorized skill verifier addresses |

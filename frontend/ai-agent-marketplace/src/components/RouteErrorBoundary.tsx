@@ -1,4 +1,5 @@
 import React from 'react';
+import { Link } from 'react-router-dom';
 import { Button } from './ui/Button';
 
 interface RouteErrorBoundaryProps {
@@ -64,6 +65,13 @@ export class RouteErrorBoundary extends React.Component<
             Report problem
           </Button>
         </div>
+        <p className="text-sm text-muted-foreground mt-6">
+          Need help? Visit the{' '}
+          <Link to="/faq" className="text-primary underline hover:no-underline">
+            FAQ &amp; Help Centre
+          </Link>
+          .
+        </p>
       </div>
     );
   }

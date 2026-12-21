@@ -13,7 +13,6 @@ import {
   scValToNative,
   Keypair,
   StrKey,
-  Account,
 } from '@stellar/stellar-sdk';
 import {
   MarketplaceClient,
@@ -21,6 +20,17 @@ import {
   formatTokenAmount,
 } from '@/lib/marketplaceClient';
 import { tryLoadEnvConfig } from '@/config/env';
+import { loadNetworkPreset, NETWORK_PRESETS } from '@/config/network';
+import {
+  isBadSeqError,
+  TxTimeoutError,
+  TxFailedError,
+  MAX_BAD_SEQ_RETRIES,
+  MAX_TIMEOUT_RETRIES,
+  retryFeedback,
+} from '@/lib/txRetry';
+import { notify } from '@/lib/notify';
+import { withFeeBuffer } from '@/components/SimulationPreview';
 
 export interface ContractConfig {
   contractId: string;
@@ -47,14 +57,28 @@ export interface StellarContextType {
    * poll until it lands. `sourcePublicKey` must be the account requiring auth
    * for this call (the contract methods here all authorize the transaction's
    * own source account, so no separate auth-entry signing step is needed).
+   *
+   * Includes:
+   *   • Simulation-first with fee/auth preview modal (#286)
+   *   • Bounded retries on txBadSeq (account sequence refresh) (#287)
+   *   • Bounded retries on polling timeout with unknown-outcome warning (#287)
    */
   invokeContractWrite: (
     method: string,
     args: xdr.ScVal[],
     sourcePublicKey: string,
     signTransaction: (xdr: string) => Promise<string>,
+    /** Optional: override the action label shown in the simulation preview. */
+    actionLabel?: string,
   ) => Promise<xdr.ScVal | null>;
   getContractClient: () => MarketplaceClient | null;
+  /**
+   * Register a simulation-preview confirm function from the UI layer.
+   * StellarProvider calls this instead of window.confirm (#286).
+   */
+  setSimulationConfirm: (
+    fn: ((params: import('@/components/SimulationPreview').SimulationPreviewParams) => Promise<boolean>) | null,
+  ) => void;
 }
 
 const StellarContext = createContext<StellarContextType | null>(null);
@@ -101,6 +125,21 @@ export const StellarProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [rpc, setRpc] = useState<SorobanRpc.Server | null>(null);
   const [config, setConfig] = useState<ContractConfig | null>(null);
   const [isConnected, setIsConnected] = useState(false);
+
+  // Pluggable simulation-preview confirm function (#286).
+  // The UI layer (e.g. a component using useSimulationPreview) registers this
+  // so the context can show the modal instead of window.confirm.
+  const simulationConfirmRef = React.useRef<
+    | ((params: import('@/components/SimulationPreview').SimulationPreviewParams) => Promise<boolean>)
+    | null
+  >(null);
+
+  const setSimulationConfirm = useCallback(
+    (fn: ((params: import('@/components/SimulationPreview').SimulationPreviewParams) => Promise<boolean>) | null) => {
+      simulationConfirmRef.current = fn;
+    },
+    [],
+  );
 
   const connect = useCallback(async (newConfig: ContractConfig) => {
     try {
@@ -194,59 +233,152 @@ export const StellarProvider: React.FC<{ children: React.ReactNode }> = ({ child
   // Build, sign and submit a real transaction (as opposed to `invokeContract`,
   // which only simulates). Used for every mutation — posting jobs, bidding,
   // accepting bids, etc.
+  //
+  // Enhancements:
+  //   #286 — simulate first, show fee/auth preview modal before signing
+  //   #287 — bounded retries on txBadSeq (sequence refresh) and poll timeouts
   const invokeContractWrite = useCallback(async (
     method: string,
     args: xdr.ScVal[],
     sourcePublicKey: string,
     signTransaction: (xdr: string) => Promise<string>,
+    actionLabel?: string,
   ): Promise<xdr.ScVal | null> => {
     if (!contract || !rpc || !config) throw new Error('Not connected to the marketplace contract.');
 
-    const sourceAccount = await rpc.getAccount(sourcePublicKey);
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: BASE_FEE,
-      networkPassphrase: config.networkPassphrase,
-    })
-      .addOperation(contract.call(method, ...args))
-      .setTimeout(60)
-      .build();
+    const tracker = useTxTracker.getState();
+    const label = actionLabel ?? method;
 
-    // Always simulate first: a failed simulation blocks signing, and a
-    // successful one gives us the footprint/auth/resource fees to attach.
-    const simResult = await rpc.simulateTransaction(tx);
-    if (SorobanRpc.Api.isSimulationError(simResult)) {
-      throw new Error(describeSimulationError(simResult.error));
-    }
-    const prepared = SorobanRpc.assembleTransaction(tx, simResult).build();
+    // --- simulation + fee preview (#286) ------------------------------------
+    // Always simulate first. If the simulation fails, surface the error in the
+    // preview modal (user can still proceed or cancel). A successful simulation
+    // gives us the footprint/auth/resource fees to assemble into the tx.
 
-    // Show the estimated network fee (and the USDC amount, if the call takes
-    // one) before handing the transaction to the wallet for signing.
-    const feeLines = [`Estimated network fee: ${formatTokenAmount(prepared.fee, 7)} XLM`];
+    const buildAndSimulate = async () => {
+      const sourceAccount = await rpc.getAccount(sourcePublicKey);
+      const tx = new TransactionBuilder(sourceAccount, {
+        fee: BASE_FEE,
+        networkPassphrase: config.networkPassphrase,
+      })
+        .addOperation(contract.call(method, ...args))
+        .setTimeout(60)
+        .build();
+      const simResult = await rpc.simulateTransaction(tx);
+      return { tx, simResult, sourceAccount };
+    };
+
+    let { tx, simResult } = await buildAndSimulate();
+
+    // Extract optional USDC i128 arg for display in the preview.
     const usdcArg = args.find((arg) => arg.switch().name === 'scvI128');
-    if (usdcArg) {
-      feeLines.push(`USDC amount: ${formatTokenAmount(scValToNative(usdcArg), 7)} USDC`);
-    }
-    if (!window.confirm(`${feeLines.join('\n')}\n\nSign and submit this transaction?`)) {
-      throw new Error('Transaction cancelled.');
+    const usdcAmount = usdcArg ? BigInt(scValToNative(usdcArg) as bigint) : null;
+
+    // If simulation succeeded, assemble the transaction now so we can show the
+    // real post-assembly fee. If it errored we still show the preview modal so
+    // the user can see the error message and decide whether to proceed.
+    let prepared: Transaction | null = null;
+    if (!SorobanRpc.Api.isSimulationError(simResult)) {
+      prepared = SorobanRpc.assembleTransaction(tx, simResult).build();
     }
 
+    const feeForDisplay = prepared ? withFeeBuffer(prepared.fee) : BASE_FEE;
+
+    // Show the preview modal — either fee review or the simulation error.
+    const confirmFn = simulationConfirmRef.current;
+    let confirmed: boolean;
+    if (confirmFn) {
+      confirmed = await confirmFn({
+        fee: feeForDisplay,
+        simResult,
+        usdcAmount,
+        actionLabel: label.replace(/_/g, ' '),
+      });
+    } else {
+      // Fallback: window.confirm (headless environments, early load).
+      const feeXlm = (Number(feeForDisplay) / 1e7).toFixed(7);
+      const lines = [`Estimated network fee: ${feeXlm} XLM`];
+      if (usdcAmount && usdcAmount > 0n) {
+        lines.push(`USDC amount: ${formatTokenAmount(usdcAmount, 7)} USDC`);
+      }
+      if (SorobanRpc.Api.isSimulationError(simResult)) {
+        const simErr = describeSimulationError(
+          (simResult as SorobanRpc.Api.SimulateTransactionErrorResponse).error,
+        );
+        lines.unshift(`⚠️ Simulation error: ${simErr}\n`);
+        lines.push('\nProceed anyway?');
+      } else {
+        lines.push('\nSign and submit?');
+      }
+      confirmed = window.confirm(lines.join('\n'));
+    }
+
+    if (!confirmed) throw new Error('Transaction cancelled.');
+
+    // If we hadn't assembled yet (simulation error path), try to assemble now.
+    // If the simulation is a hard error we still attempt assembly — it may fail
+    // at the network level, which the tracker records as 'failed'.
+    if (!prepared) {
+      if (!SorobanRpc.Api.isSimulationError(simResult)) {
+        prepared = SorobanRpc.assembleTransaction(tx, simResult).build();
+      } else {
+        // Simulation error: build a minimal tx without assembly (the user chose
+        // to proceed). It will very likely fail on-chain; we surface that.
+        prepared = tx as unknown as Transaction;
+      }
+    }
+
+    // --- sign ---------------------------------------------------------------
     const signedXdr = await signTransaction(prepared.toXDR());
     const signedTx = TransactionBuilder.fromXDR(signedXdr, config.networkPassphrase) as Transaction;
 
-    // #186: when a fee sponsor is configured, the platform pays the network
-    // fee via a fee-bump transaction. Fall back to a user-paid submission if
-    // the sponsor declines (disabled, rate limited, budget exhausted).
-    let hash = await submitSponsored(signedXdr);
-    if (!hash) {
-      const sendResult = await rpc.sendTransaction(signedTx);
-      if (sendResult.status === 'ERROR') {
-        throw new Error('Failed to submit transaction to the network.');
+    // --- submit with txBadSeq retry (#287) -----------------------------------
+    let hash: string | null = null;
+    let badSeqAttempt = 0;
+
+    while (badSeqAttempt <= MAX_BAD_SEQ_RETRIES) {
+      try {
+        hash = await submitSponsored(signedXdr);
+        if (!hash) {
+          const sendResult = await rpc.sendTransaction(signedTx);
+          if (sendResult.status === 'ERROR') {
+            const errXdr = (sendResult as any).errorResultXdr ?? '';
+            if (isBadSeqError(errXdr) || isBadSeqError(sendResult.status)) {
+              throw new Error('txBadSeq');
+            }
+            throw new Error(
+              `Failed to submit transaction to the network.${errXdr ? ` (${errXdr})` : ''}`,
+            );
+          }
+          hash = sendResult.hash;
+        }
+        break; // success — exit retry loop
+      } catch (err) {
+        if (isBadSeqError(err) && badSeqAttempt < MAX_BAD_SEQ_RETRIES) {
+          badSeqAttempt++;
+          notify.warning(retryFeedback('bad_seq', badSeqAttempt));
+          // Re-fetch account, rebuild, re-simulate, re-assemble, re-sign.
+          const rebuilt = await buildAndSimulate();
+          tx = rebuilt.tx;
+          simResult = rebuilt.simResult;
+          if (!SorobanRpc.Api.isSimulationError(simResult)) {
+            prepared = SorobanRpc.assembleTransaction(rebuilt.tx, simResult).build();
+          }
+          const newSignedXdr = await signTransaction(prepared!.toXDR());
+          const newSignedTx = TransactionBuilder.fromXDR(
+            newSignedXdr,
+            config.networkPassphrase,
+          ) as Transaction;
+          // Rebind so the next iteration uses the freshly signed tx.
+          Object.assign(signedTx, newSignedTx);
+          continue;
+        }
+        throw err;
       }
-      hash = sendResult.hash;
     }
 
-    // #184: track the hash so its status survives a page refresh.
-    const tracker = useTxTracker.getState();
+    if (!hash) throw new Error('Failed to obtain a transaction hash after retries.');
+
+    // Track the hash so its status survives a page refresh (#184).
     tracker.track({
       hash,
       label: method,
@@ -255,24 +387,61 @@ export const StellarProvider: React.FC<{ children: React.ReactNode }> = ({ child
       submittedAt: Date.now(),
     });
 
-    let txResult = await rpc.getTransaction(hash);
-    const deadline = Date.now() + 30000;
-    while (txResult.status === SorobanRpc.Api.GetTransactionStatus.NOT_FOUND) {
-      if (Date.now() > deadline) {
-        throw new Error('Timed out waiting for transaction confirmation.');
+    // --- poll for confirmation with timeout retry (#287) ---------------------
+    const POLL_INTERVAL_MS = 1500;
+    const DEADLINE_MS = 30_000;
+
+    const pollUntilLanded = async (currentHash: string): Promise<xdr.ScVal | null> => {
+      let txResult = await rpc.getTransaction(currentHash);
+      const deadline = Date.now() + DEADLINE_MS;
+
+      while (txResult.status === SorobanRpc.Api.GetTransactionStatus.NOT_FOUND) {
+        if (Date.now() > deadline) {
+          throw new TxTimeoutError(currentHash, 1);
+        }
+        await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
+        txResult = await rpc.getTransaction(currentHash);
       }
-      await new Promise((resolve) => setTimeout(resolve, 1500));
-      txResult = await rpc.getTransaction(hash);
-    }
 
-    if (txResult.status !== SorobanRpc.Api.GetTransactionStatus.SUCCESS) {
-      tracker.setStatus(hash, 'failed');
-      throw new Error(`Transaction failed with status: ${txResult.status}`);
-    }
-    tracker.setStatus(hash, 'success');
+      if (txResult.status !== SorobanRpc.Api.GetTransactionStatus.SUCCESS) {
+        tracker.setStatus(currentHash, 'failed');
+        throw new TxFailedError(currentHash, txResult.status);
+      }
 
-    return (txResult as SorobanRpc.Api.GetSuccessfulTransactionResponse).returnValue ?? null;
-  }, [contract, rpc, config]);
+      tracker.setStatus(currentHash, 'success');
+      return (txResult as SorobanRpc.Api.GetSuccessfulTransactionResponse).returnValue ?? null;
+    };
+
+    let timeoutAttempt = 0;
+    while (true) {
+      try {
+        return await pollUntilLanded(hash);
+      } catch (err) {
+        if (err instanceof TxTimeoutError && timeoutAttempt < MAX_TIMEOUT_RETRIES) {
+          timeoutAttempt++;
+          notify.warning(retryFeedback('timeout', timeoutAttempt));
+          // Re-submit the same signed XDR (Stellar deduplicates by tx hash).
+          try {
+            const resend = await rpc.sendTransaction(signedTx);
+            if (resend.hash) hash = resend.hash;
+          } catch {
+            // Ignore re-submission errors; keep polling the original hash.
+          }
+          continue;
+        }
+        if (err instanceof TxTimeoutError) {
+          // Exhausted retries — outcome is unknown.
+          notify.warning(
+            'Transaction outcome unknown',
+            `The transaction ${hash.slice(0, 8)}…${hash.slice(-4)} has not confirmed yet. ` +
+              'Check your transaction history for its final status.',
+          );
+          throw err;
+        }
+        throw err;
+      }
+    }
+  }, [contract, rpc, config, simulationConfirmRef]);
 
   // #184: resume polling transactions that were still pending when the page
   // was last closed or refreshed.
@@ -334,6 +503,24 @@ export const StellarProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [isConnected, invokeContract, invokeContractWrite]);
 
   useEffect(() => {
+    // Priority 1: persisted network preset switch (from Settings → Network tab, #288).
+    // This takes precedence over the generic stellar-contract-config so the
+    // user's chosen preset survives a page refresh.
+    const savedPreset = loadNetworkPreset();
+    if (savedPreset) {
+      const preset = NETWORK_PRESETS[savedPreset];
+      const contractId = (import.meta.env.VITE_CONTRACT_ID as string | undefined) ?? preset.usdcContractId;
+      connect({
+        contractId,
+        rpcUrl: preset.rpcUrl,
+        networkPassphrase: preset.networkPassphrase,
+      }).catch((err) =>
+        console.error('Failed to restore network preset:', err),
+      );
+      return;
+    }
+
+    // Priority 2: previously saved custom contract config (manual / advanced).
     const saved = localStorage.getItem('stellar-contract-config');
     if (saved) {
       try {
@@ -345,10 +532,7 @@ export const StellarProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
     }
 
-    // No saved config — fall back to the validated build-time env config (see
-    // src/config/env.ts and .env.example) so the marketplace connects
-    // automatically rather than requiring a manual "connect" step that the UI
-    // never actually offers. Invalid env is surfaced by <EnvErrorScreen />.
+    // Priority 3: build-time env config.
     const { config: envConfig } = tryLoadEnvConfig();
     if (envConfig) {
       connect({
@@ -373,6 +557,7 @@ export const StellarProvider: React.FC<{ children: React.ReactNode }> = ({ child
       invokeContract,
       invokeContractWrite,
       getContractClient: () => contractClient,
+      setSimulationConfirm,
     }}>
       {children}
     </StellarContext.Provider>

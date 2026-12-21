@@ -12,6 +12,18 @@ export const Terms: React.FC = () => {
           <CardDescription>Version {TERMS_VERSION}</CardDescription>
         </CardHeader>
         <CardContent className="space-y-6 text-sm leading-relaxed">
+          <div
+            role="note"
+            aria-label="Placeholder notice"
+            className="rounded-md border border-amber-300 bg-amber-50 px-4 py-3 text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200"
+          >
+            <p className="font-semibold">Placeholder — pending legal review</p>
+            <p className="mt-1 text-xs">
+              This copy is a draft for development purposes only and is not legal advice. It will be
+              replaced with reviewed terms before public mainnet launch.
+            </p>
+          </div>
+
           <section className="space-y-2">
             <h2 className="text-lg font-semibold">1. The service</h2>
             <p>
