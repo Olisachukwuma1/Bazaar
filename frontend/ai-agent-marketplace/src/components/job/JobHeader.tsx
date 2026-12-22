@@ -9,6 +9,8 @@ import type { Job } from '@/lib/types';
 import { formatPrice, getSkillColor } from '@/pages/Marketplace';
 import { format } from 'date-fns/format';
 import { formatDistanceToNow } from 'date-fns/formatDistanceToNow';
+import { Identicon } from '@/components/ui/Identicon';
+import { Markdown } from '@/components/ui/Markdown';
 
 export const statusConfig = {
   Open:       { label: 'Open for Bids',   color: 'success'     as const, icon: DollarSign },
@@ -61,6 +63,12 @@ export const JobHeader: React.FC<JobHeaderProps> = ({ job, daysLeft, isExpired }
           </div>
         </div>
 
+        {job.description && (
+          <div className="mb-4 text-sm">
+            <Markdown content={job.description} />
+          </div>
+        )}
+
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-sm">
           <div className="flex items-center gap-2">
             <Clock className="h-4 w-4 text-muted-foreground" />
@@ -71,7 +79,7 @@ export const JobHeader: React.FC<JobHeaderProps> = ({ job, daysLeft, isExpired }
             </span>
           </div>
           <div className="flex items-center gap-2">
-            <User className="h-4 w-4 text-muted-foreground" />
+            <Identicon address={job.client} size={20} className="shrink-0" />
             <span className="truncate">
               Client: {job.client.slice(0, 6)}…{job.client.slice(-4)}
             </span>

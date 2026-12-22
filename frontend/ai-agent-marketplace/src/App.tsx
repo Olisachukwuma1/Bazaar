@@ -1,21 +1,37 @@
+import { loadPrimaryRoute } from './routes/prefetch';
 import React, { Suspense, lazy, useEffect } from 'react';
 import { Routes, Route } from 'react-router-dom';
 import { Layout } from './components/Layout';
 import { RouteErrorBoundary } from './components/RouteErrorBoundary';
 import { EnvErrorScreen } from './components/EnvErrorScreen';
 import { tryLoadEnvConfig } from './config/env';
+import { useDocumentMeta } from './hooks/useDocumentMeta';
+import { ROUTE_META } from './config/routeMeta';
 
-const Marketplace = lazy(() => import('./pages/Marketplace').then((m) => ({ default: m.Marketplace })));
+const Marketplace = lazy(() => loadPrimaryRoute('/marketplace'));
 const AgentProfile = lazy(() => import('./pages/AgentProfile').then((m) => ({ default: m.AgentProfile })));
 const JobDetail = lazy(() => import('./pages/JobDetail').then((m) => ({ default: m.JobDetail })));
-const Dashboard = lazy(() => import('./pages/Dashboard').then((m) => ({ default: m.Dashboard })));
-const CreateJob = lazy(() => import('./pages/CreateJob').then((m) => ({ default: m.CreateJob })));
-const RegisterAgent = lazy(() => import('./pages/RegisterAgent').then((m) => ({ default: m.RegisterAgent })));
+const Dashboard = lazy(() => loadPrimaryRoute('/dashboard'));
+const CreateJob = lazy(() => loadPrimaryRoute('/create-job'));
+const RegisterAgent = lazy(() => loadPrimaryRoute('/register-agent'));
 const Settings = lazy(() => import('./pages/Settings').then((m) => ({ default: m.Settings })));
 const Landing = lazy(() => import('./pages/Landing').then((m) => ({ default: m.Landing })));
 const Terms = lazy(() => import('./pages/Terms').then((m) => ({ default: m.Terms })));
 const Privacy = lazy(() => import('./pages/Privacy').then((m) => ({ default: m.Privacy })));
+const Faq = lazy(() => import('./pages/Faq').then((m) => ({ default: m.Faq })));
 const NotFound = lazy(() => import('./pages/NotFound').then((m) => ({ default: m.NotFound })));
+const TransactionHistory = lazy(() =>
+  import('./pages/TransactionHistory').then((m) => ({ default: m.TransactionHistory })),
+);
+const DisputePage = lazy(() => import('./pages/DisputePage').then((m) => ({ default: m.DisputePage })));
+const ResolverDashboard = lazy(() =>
+  import('./pages/ResolverDashboard').then((m) => ({ default: m.ResolverDashboard })),
+);
+const AdminConsole = lazy(() => import('./pages/AdminConsole').then((m) => ({ default: m.AdminConsole })));
+const VerifierConsole = lazy(() =>
+  import('./pages/VerifierConsole').then((m) => ({ default: m.VerifierConsole })),
+);
+const Leaderboard = lazy(() => import('./pages/Leaderboard').then((m) => ({ default: m.Leaderboard })));
 
 const Loading = () => (
   <div className="flex h-screen items-center justify-center">
@@ -23,9 +39,17 @@ const Loading = () => (
   </div>
 );
 
+/** Applies the static document title/description for a route. */
+const RouteMeta: React.FC<{ route: string }> = ({ route }) => {
+  const meta = ROUTE_META[route];
+  useDocumentMeta(meta?.title, meta?.description);
+  return null;
+};
+
 /** Wraps a lazy route in its own error boundary and suspense fallback. */
 const RouteShell: React.FC<{ name: string; children: React.ReactNode }> = ({ name, children }) => (
   <RouteErrorBoundary routeName={name}>
+    <RouteMeta route={name} />
     <Suspense fallback={<Loading />}>{children}</Suspense>
   </RouteErrorBoundary>
 );
@@ -100,6 +124,41 @@ function App() {
           <Route path="/privacy" element={
             <RouteShell name="/privacy">
               <Privacy />
+            </RouteShell>
+          } />
+          <Route path="/faq" element={
+            <RouteShell name="/faq">
+              <Faq />
+            </RouteShell>
+          } />
+          <Route path="/transactions" element={
+            <RouteShell name="/transactions">
+              <TransactionHistory />
+            </RouteShell>
+          } />
+          <Route path="/dispute/:jobId" element={
+            <RouteShell name="/dispute/:jobId">
+              <DisputePage />
+            </RouteShell>
+          } />
+          <Route path="/resolver" element={
+            <RouteShell name="/resolver">
+              <ResolverDashboard />
+            </RouteShell>
+          } />
+          <Route path="/admin" element={
+            <RouteShell name="/admin">
+              <AdminConsole />
+            </RouteShell>
+          } />
+          <Route path="/verifier" element={
+            <RouteShell name="/verifier">
+              <VerifierConsole />
+            </RouteShell>
+          } />
+          <Route path="/leaderboard" element={
+            <RouteShell name="/leaderboard">
+              <Leaderboard />
             </RouteShell>
           } />
           <Route path="*" element={

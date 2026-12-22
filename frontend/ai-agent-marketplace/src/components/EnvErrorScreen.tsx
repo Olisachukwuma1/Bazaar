@@ -24,6 +24,16 @@ export const EnvErrorScreen: React.FC<{ error: EnvConfigError }> = ({ error }) =
           <li key={issue}>{issue}</li>
         ))}
       </ul>
+      <p className="mt-4 text-sm text-muted-foreground">
+        Need help? Visit the{' '}
+        <a
+          href="/faq#configuration"
+          className="font-medium text-primary underline underline-offset-4 hover:text-primary/80"
+        >
+          FAQ &amp; Help Centre
+        </a>{' '}
+        for troubleshooting steps.
+      </p>
     </div>
   </div>
 );
